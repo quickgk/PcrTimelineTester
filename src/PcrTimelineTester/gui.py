@@ -6,9 +6,9 @@ through :class:`PcrTimelineTester.session.TuneSession`, i.e. the same job, the s
 files, the same "write the axis once at the end" rule as the console.
 
 Threading rule: the session runs in a worker thread, and *only* the main thread
-touches widgets.  The worker talks to the UI through a ``queue.Queue`` that a
-``after()`` pump drains every 120 ms (worker enqueues, a timer pumps); widgets
-are only ever touched from the main thread.
+touches widgets. The worker talks to the UI through queues. A timer drains
+control messages first and renders logs in short batches, so a verbose search
+cannot occupy the Tk event loop for an unbounded duration.
 
 The server is addressed by "where PCRCalculator lives" + "which port", not by URL:
 starting a run launches ``PCRCalculatorServer.exe`` on that port when nothing is
@@ -27,12 +27,14 @@ from pathlib import Path
 import queue
 import sys
 import threading
+import time
 import traceback
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
+from . import __version__
 from . import modes as mode_registry
 from .client import DEFAULT_CALC_STATS
 from .character_grid import CharacterGrid
@@ -46,7 +48,10 @@ from .modes import FrameSettings
 from .report import CONFIG, STATE, read_json, timestamp_dir
 from .savefile import SaveFile, read_save
 from .search import SearchSettings, ThresholdMode
-from .server import DEFAULT_PORT, HostedServer, endpoint_for, find_server
+from .server import (
+    DEFAULT_PORT, HostedServer, archive_paths, compare_archives, endpoint_for,
+    find_server, port_open, update_server_archive,
+)
 from .session import CANCELLED, GaSession, TuneSession, OK
 from .settings import read_settings, settings_path, write_settings
 
@@ -101,6 +106,30 @@ def _install_crash_handler() -> Path:
 
 
 PUMP_MS = 120
+# 界面每次只占用一小段时间处理后台消息，避免日志高峰卡住 Tk 事件循环。
+PUMP_BUDGET_MS = 20
+PUMP_MAX_EVENTS = 400
+PUMP_ACTIVE_MS = 10
+
+
+def _enable_axis_drop(root: tk.Tk, on_paths) -> None:
+    """Register all current Tk widgets as native file drop targets."""
+    from tkinterdnd2 import COPY, DND_FILES
+
+    def on_drop(event):
+        on_paths(root.tk.splitlist(event.data))
+        return COPY
+
+    def register(widget):
+        try:
+            widget.drop_target_register(DND_FILES)
+            widget.dnd_bind("<<Drop>>", on_drop)
+        except tk.TclError:
+            pass
+        for child in widget.winfo_children():
+            register(child)
+
+    register(root)
 
 
 def _icon_dir_text() -> str:
@@ -490,6 +519,7 @@ class App(ttk.Frame):
         self.session: TuneSession | None = None
         self.worker: threading.Thread | None = None
         self.events: queue.Queue = queue.Queue()
+        self.log_events: queue.Queue[str] = queue.Queue()
         self.roster_results: list[dict] = []
         self.roster_source = None
         self.roster_result_settings = None
@@ -503,7 +533,7 @@ class App(ttk.Frame):
         self.last_run_dir: Path | None = None
         self.axis_dir = Path.cwd()
         # 输出根目录：载入结果轴时沿用最初那条轴的目录，免得 runs 套 runs
-        self.output_root: Path | None = None
+        self.axis_runs_dir: Path | None = None
         self.hosted: HostedServer | None = None
         self._tips: list[Tooltip] = []
 
@@ -521,8 +551,7 @@ class App(ttk.Frame):
         self._sync_mode()
         self._set_running(False)
         self._restore_settings(saved)
-        if excel is not None:
-            self.open_axis(Path(excel))
+        self._restore_startup_axis(saved, excel)
         self._pump()
 
     # ------------------------------------------------------------------ layout
@@ -533,6 +562,7 @@ class App(ttk.Frame):
         self.calculator_var = tk.StringVar()
         self.port_var = tk.StringVar(value=str(DEFAULT_PORT))
         self.autostart_var = tk.BooleanVar(value=True)
+        self.check_archive_var = tk.BooleanVar(value=True)
         self.battle_time_var = tk.StringVar(value="90")
         self.seed_var = tk.StringVar(value="666")
         self.samples_var = tk.StringVar(value="1")
@@ -546,7 +576,7 @@ class App(ttk.Frame):
         self.threshold_var = tk.StringVar(value="500000")
         self.threshold_mode_var = tk.StringVar(value=ThresholdMode.ABSOLUTE.label)
         self.peak_tolerance_var = tk.StringVar(value="0.5")
-        self.chunk_var = tk.StringVar(value="8")
+        self.chunk_var = tk.StringVar(value="16")
         self.include_boss_var = tk.BooleanVar(value=False)
         self.verify_var = tk.BooleanVar(value=True)
         self.only_checked_var = tk.BooleanVar(value=False)
@@ -572,6 +602,8 @@ class App(ttk.Frame):
         self.ga_seed_var = tk.StringVar(value="42")
         self.delay_var = tk.StringVar(value="3")
         self.legacy_ub_var = tk.BooleanVar(value=False)
+        self.consider_set_var = tk.BooleanVar(value=False)
+        self.consider_auto_var = tk.BooleanVar(value=False)
         self.own_skill_var = tk.BooleanVar(value=True)
         self.other_skill_var = tk.BooleanVar(value=False)
         # 退火模式的参数
@@ -587,15 +619,26 @@ class App(ttk.Frame):
         self.anneal_restarts_var = tk.StringVar(value="1")
         self.report_every_var = tk.StringVar(value="25")
         self.anneal_delay_var = tk.StringVar(value="3")
-        # 0 押轴：只多一个「锁定站位」，其余复用「通用」页的战斗秒数/种子/采样/场次/超时/复核
-        self.zero_iterations_var = tk.StringVar(value="1200")
-        self.zero_batch_var = tk.StringVar(value="4")
-        self.zero_ub_limit_var = tk.StringVar(value="12")
+        shared = {"battle_time", "seed", "samples", "timeout", "verify"}
+        self.zero_vars = {
+            param.name: tk.StringVar(value=param.text(param.default))
+            for param in mode_registry.ZERO_PARAMS if param.name not in shared
+        }
         self.roster_pool_var = tk.StringVar(value="")
+        self.roster_current_team_var = tk.BooleanVar(value=False)
+        self.roster_chain_teams_var = tk.StringVar(value="单队")
+        self.roster_beam_width_var = tk.StringVar(value="16")
         self.to_max_attr_var = tk.BooleanVar(value=True)
-        from .roster import ACCESSORIES
+        from .roster import ACCESSORIES, DEFAULT_CHAIN_SHORTLIST
+        self.roster_screen_vars = {
+            param.name: tk.StringVar(value=str(
+                DEFAULT_CHAIN_SHORTLIST if param.name == "chain_shortlist" else param.default
+            ))
+            for param in mode_registry.CHAIN_SCREEN_PARAMS
+        }
         self.accessory_vars = {kind: tk.BooleanVar(value=False) for kind in ACCESSORIES}
         self.accessory_locks = {}
+        self.clan_ex_locks = {}
         self.every_combo_var = tk.BooleanVar(value=True)
         self.roster_book = None
         self.roster_groups: list = []
@@ -711,8 +754,10 @@ class App(ttk.Frame):
         port_entry = ttk.Entry(server, textvariable=self.port_var, width=8)
         port_entry.grid(row=1, column=1, sticky="w", padx=6)
         self._hint(port_entry, "摸轴器监听端口，默认 8080。")
-        ttk.Checkbutton(server, text="开始搜索时自动启动摸轴器", variable=self.autostart_var).grid(
+        ttk.Checkbutton(server, text="检测存档版本", variable=self.check_archive_var).grid(
             row=2, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(server, text="开始搜索时自动启动摸轴器", variable=self.autostart_var).grid(
+            row=3, column=0, columnspan=3, sticky="w")
         self.tab_shared = ttk.Frame(shared_area)
         self.tab_shared.grid(row=1, column=0, sticky="ew")
         self.mode_pages = {key: ttk.Frame(modes_area) for key, _ in MODES}
@@ -720,7 +765,6 @@ class App(ttk.Frame):
         self.tab_ga = self.mode_pages["ga"]
         self.tab_anneal = self.mode_pages["anneal"]
         self.tab_roster = self.mode_pages["roster"]
-        self.tab_zero = self.mode_pages["zero"]
         for tab in (self.tab_shared, *self.mode_pages.values()):
             tab.columnconfigure(1, weight=1)
             tab.columnconfigure(3, weight=1)
@@ -736,6 +780,8 @@ class App(ttk.Frame):
         note = ttk.Label(cycle, style="Muted.TLabel", justify="left", wraplength=300,
                          text="循环搜索会根据 TP 到账和技能命中，尝试增减 UB 或重排队友的出手顺序。"
                               "搜索层数决定能连续改几步，保留分支决定每层留下几种打法，每支候选决定每种打法试多少次。"
+                              "\n\n只跑精调时，将「搜索层数」设为 0，「精调持平轮数」至少设为 1，默认 2。"
+                              "程序从载入的轴开始精调，连续无提升的轮数达到设定值时结束。"
                               "\n\n结果表保留整场期望伤害最高的轴。找到比原轴多开 UB 的打法时，还会另存多发分支。")
         note.grid(row=len(mode_registry.CYCLE_PARAMS), column=0, columnspan=4, sticky="ew", pady=(12, 0))
         self._build_shared(self.tab_shared)
@@ -743,7 +789,7 @@ class App(ttk.Frame):
         self._build_ga(self.tab_ga)
         self._build_anneal(self.tab_anneal)
         self._build_roster(self.tab_roster)
-        self._build_zero(self.tab_zero)
+        self._build_zero(self.mode_pages[mode_registry.ZERO])
         for tab in (self.tab_shared, *self.mode_pages.values()):
             notes = [w for w in tab.winfo_children() if isinstance(w, ttk.Label)
                      and w.cget("style") == "Muted.TLabel"]
@@ -914,9 +960,9 @@ class App(ttk.Frame):
             ("停滞停止", self.stagnation_var, "GA 种子", self.ga_seed_var,
              "连着多少代没有进步就提前结束，省时间（0 = 一直跑到代数上限）。",
              "遗传算法自己的随机种子。同一种子 + 同一配置可复现。"),
-            ("退避帧数", self.delay_var, "", None,
-             "遗传算法自己的随机种子。同一种子 + 同一配置可复现。",
-             "基因池额外加入 1..N 帧的候选值，用来给 UB 留一点提前/推迟的余地。"),
+            ("UB 延迟候选帧数", self.delay_var, "", None,
+             "基因池额外加入 1..N 帧的延迟值；设为 0 时不加入这组候选。",
+             ""),
         ]
         row = 0
         for left_label, left_var, right_label, right_var, left_tip, right_tip in pairs:
@@ -965,11 +1011,17 @@ class App(ttk.Frame):
         legacy = ttk.Checkbutton(flags, text="加入旧版 UB 候选", variable=self.legacy_ub_var)
         legacy.grid(row=0, column=0, sticky="w")
         self._hint(legacy, "往基因池里加入旧版 UB 的编码，适合这条轴本来就混着旧版 UB 的情况。")
+        set_ub = ttk.Checkbutton(flags, text="加入 SET UB", variable=self.consider_set_var)
+        set_ub.grid(row=0, column=1, sticky="w", padx=6)
+        self._hint(set_ub, "加入队友通过 SET 技能触发 UB 的候选条件。")
+        auto_ub = ttk.Checkbutton(flags, text="加入 AUTO UB", variable=self.consider_auto_var)
+        auto_ub.grid(row=0, column=2, sticky="w", padx=6)
+        self._hint(auto_ub, "加入本角色通过 AUTO 技能触发 UB 的候选条件。")
         own = ttk.Checkbutton(flags, text="加入本角色技能", variable=self.own_skill_var)
-        own.grid(row=0, column=1, sticky="w", padx=6)
+        own.grid(row=1, column=0, sticky="w")
         self._hint(own, "让基因池包含本角色自己的技能段（一般都要开）。")
         other = ttk.Checkbutton(flags, text="加入其他角色技能", variable=self.other_skill_var)
-        other.grid(row=1, column=0, sticky="w")
+        other.grid(row=1, column=1, sticky="w", padx=6)
         self._hint(other, "把其他角色的技能段也放进池子，搜索面更大但更慢。")
         row += 1
 
@@ -999,8 +1051,8 @@ class App(ttk.Frame):
             ("链式替换", self.chain_chance_var, "手动指定", self.manual_chance_var,
              "某条序列上连续一段整体换掉基因的概率。",
              "先等概率挑角色、再改这一条里的一刀的概率。"),
-            ("退避帧数", self.anneal_delay_var, "", None,
-             "基因池额外加入 1..N 帧的候选值，给 UB 留一点提前/推迟的余地。",
+            ("UB 延迟候选帧数", self.anneal_delay_var, "", None,
+             "基因池额外加入 1..N 帧的延迟值；设为 0 时不加入这组候选。",
              ""),
         ]
         row = 0
@@ -1089,6 +1141,47 @@ class App(ttk.Frame):
         self._hint(load, "载入之前保存的候选池与分组预设。")
 
         row = 3
+        current_team = ttk.Checkbutton(roster, text="测试当前阵容", variable=self.roster_current_team_var)
+        current_team.grid(row=row, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self._hint(current_team, "只测试导入表格中的五名角色；候选池和分组设置保留。")
+        row += 1
+        chain = ttk.Frame(roster)
+        chain.grid(row=row, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Label(chain, text="黎明界连战队数").pack(side="left")
+        self.roster_chain_count = ttk.Combobox(
+            chain, textvariable=self.roster_chain_teams_var, values=("单队", "两队", "三队"),
+            width=6, state="readonly",
+        )
+        self.roster_chain_count.pack(side="left", padx=(5, 12))
+        self.roster_chain_count.bind(
+            "<<ComboboxSelected>>", lambda _event: self._set_roster_chain_controls(False)
+        )
+        self._hint(self.roster_chain_count, "仅适用于 labyrinthBossType=3；每队由不同的五名候选角色组成。")
+        ttk.Label(chain, text="保留分支").pack(side="left")
+        self.roster_beam_width_entry = ttk.Spinbox(
+            chain, textvariable=self.roster_beam_width_var, from_=1, to=256, width=4,
+        )
+        self.roster_beam_width_entry.pack(side="left", padx=(5, 0))
+        self._hint(self.roster_beam_width_entry, "每轮按当前累计伤害保留的顺序分支数。数值越大搜索越久。")
+        row += 1
+        screen = ttk.LabelFrame(roster, text="抽样快筛", padding=8)
+        screen.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(8, 4))
+        screen.columnconfigure(0, weight=1)
+        self.roster_screen_entries = {}
+        for index, param in enumerate(mode_registry.CHAIN_SCREEN_PARAMS):
+            label = ttk.Label(screen, text=param.label)
+            label.grid(row=index, column=0, sticky="w", pady=2)
+            field = ttk.Spinbox(
+                screen, textvariable=self.roster_screen_vars[param.name],
+                from_=param.low, to=param.high, width=6,
+            )
+            field.grid(row=index, column=1, sticky="e", padx=(8, 0), pady=2)
+            self._hint(field, param.tip)
+            self.roster_screen_entries[param.name] = field
+        self.roster_screen_vars["chain_shortlist"].trace_add(
+            "write", lambda *_: self._set_roster_chain_controls(self.session is not None),
+        )
+        row += 1
         full = ttk.Checkbutton(roster, text="按满属性算", variable=self.to_max_attr_var)
         full.grid(row=row, column=0, columnspan=2, sticky="w", pady=(4, 0))
         self._hint(full, "勾选后按满级满 Rank 计算。非会战使用所选 EX 配装，会战使用会战 EX。")
@@ -1114,6 +1207,10 @@ class App(ttk.Frame):
         locks = ttk.Button(roster, text="设置角色饰品", command=self.choose_accessories)
         locks.grid(row=row, column=0, columnspan=4, sticky="w", pady=3)
         self.accessory_controls.append(locks)
+        self.normal_ex_widgets = (gear_row, locks)
+        self.clan_ex_button = ttk.Button(roster, text="锁定会战 EX 星级…", command=self.choose_clan_ex)
+        self.clan_ex_button.grid(row=row, column=0, columnspan=4, sticky="w", pady=3)
+        self.clan_ex_button.grid_remove()
         row += 1
         icon_row = ttk.Frame(roster)
         icon_row.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(8, 0))
@@ -1137,64 +1234,6 @@ class App(ttk.Frame):
             style="Muted.TLabel",
         )
         note.grid(row=row, column=0, columnspan=4, sticky="w", pady=(6, 0))
-
-    def _build_zero(self, tab: ttk.Frame) -> None:
-        """0 押轴：整场不打手动 UB，退火逐刀决定每刀是 O（SET）还是 X（AUTO）。"""
-        zero = tab
-        zero.columnconfigure(1, weight=1)
-        zero.columnconfigure(3, weight=1)
-        ttk.Label(zero, text="退火轮数").grid(row=0, column=0, sticky="w", pady=1)
-        iterations = ttk.Entry(zero, textvariable=self.zero_iterations_var, width=10)
-        iterations.grid(row=0, column=1, sticky="w", padx=(6, 0), pady=1)
-        self._hint(iterations, "每轮同时提几个新方案、挑能接受的那个；1200 轮大约一两分钟，5000 轮更稳。")
-        ttk.Label(zero, text="每轮候选").grid(row=0, column=2, sticky="e", pady=1)
-        batch = ttk.Entry(zero, textvariable=self.zero_batch_var, width=10)
-        batch.grid(row=0, column=3, sticky="w", padx=(6, 0), pady=1)
-        self._hint(batch, "一轮里并行试几个方案（4 已经能喂满摸轴器，再大只是排队）。")
-        ttk.Label(zero, text="最多几刀").grid(row=1, column=0, sticky="w", pady=1)
-        limit = ttk.Entry(zero, textvariable=self.zero_ub_limit_var, width=10)
-        limit.grid(row=1, column=1, sticky="w", padx=(6, 0), pady=1)
-        self._hint(limit, "每个角色最多排到第几刀；更后面的刀沿用最后一刀的设定。")
-        note = ttk.Label(
-            zero,
-            text="在自身 TP 满或队友开 UB 时，尝试让满 TP 角色同帧 SET 或等技能自然结束后 AUTO。结果表列出锚点和操作顺序。",
-            style="Muted.TLabel",
-            wraplength=760,
-            justify="left",
-        )
-        note.grid(row=2, column=0, columnspan=4, sticky="w", pady=(8, 0))
-        edge = ttk.Label(
-            zero,
-            text="战斗秒数 / 种子 / 采样 / 超时 / 跑完复核 都在「通用」页里；起始温度与结束温度用默认值即可。",
-            style="Muted.TLabel",
-        )
-        edge.grid(row=3, column=0, columnspan=4, sticky="w", pady=(4, 0))
-
-    def _zero_settings(self):
-        from .zero import ZeroSettings
-
-        return ZeroSettings(
-            endpoint=endpoint_for(self._port()),
-            battle_time=self._number(self.battle_time_var, "战斗秒数", 1, 90),
-            seed=self._number(self.seed_var, "战斗种子", -(2 ** 31), 2 ** 31 - 1),
-            samples=self._number(self.samples_var, "采样种子数", 1, 100),
-            iterations=self._number(self.zero_iterations_var, "退火轮数", 1, 200000),
-            batch=self._number(self.zero_batch_var, "每轮候选", 1, 32),
-            ub_limit=self._number(self.zero_ub_limit_var, "最多几刀", 1, 24),
-            timeout=float(self._number(self.timeout_var, "超时秒", 1, 3600, integer=False)),
-            to_max_attr=bool(self.to_max_attr_var.get()),
-            verify=bool(self.verify_var.get()),
-        )
-
-    def _apply_zero_settings(self, settings) -> None:
-        self.zero_iterations_var.set(str(settings.iterations))
-        self.zero_batch_var.set(str(settings.batch))
-        self.zero_ub_limit_var.set(str(settings.ub_limit))
-        self.battle_time_var.set(str(settings.battle_time))
-        self.seed_var.set(str(settings.seed))
-        self.samples_var.set(str(settings.samples))
-        self.to_max_attr_var.set(bool(settings.to_max_attr))
-        self.verify_var.set(bool(settings.verify))
 
     # ---------------------------------------------------------------- 分组
     def _roster_groups(self) -> list:
@@ -1407,7 +1446,7 @@ class App(ttk.Frame):
         presets[name] = {
             "pool": [int(unit) for unit in self._pool_ids()],
             "groups": [group.to_dict() for group in self.roster_groups],
-            **self._accessory_config(),
+            **self._active_gear_config(),
         }
         try:
             path = self._presets_path()
@@ -1435,7 +1474,10 @@ class App(ttk.Frame):
             GroupSpec.from_dict(item) for item in data.get("groups") or [] if isinstance(item, dict)
         ]
         self._refresh_groups()
-        self._load_accessories(data)
+        if self.save and self.save.is_clan_battle:
+            self._load_clan_ex(data)
+        else:
+            self._load_accessories(data)
         self._append_log(f"已载入预设：{name}（{len(pool)} 个候选，{len(self.roster_groups)} 个分组）")
 
     def choose_characters(self) -> None:
@@ -1609,20 +1651,43 @@ class App(ttk.Frame):
             return table
 
         tree = result_table(("rank", "team", "operation", "damage", "gear"), 12)
+        result_save = self.roster_source or self.save
+        result_settings = self.roster_result_settings
+        clan = result_save is not None and result_save.is_clan_battle
+        gear_label = "会战 EX 星级" if clan else "EX 饰品"
+        clan_locks = result_settings.clan_ex_locks if clan and result_settings else ()
         for key, text, width, anchor in (
             ("rank", "#", 46, "center"),
             ("team", "队伍", 320, "w"),
             ("operation", "操作", 330, "w"),
             ("damage", "伤害", 110, "e"),
-            ("gear", "EX 饰品", 330, "w"),
+            ("gear", gear_label, 330, "w"),
         ):
             tree.heading(key, text=text)
             tree.column(key, width=width, stretch=False, anchor=anchor)
-        from .roster import accessory_text, lineup_names, lineup_text
+        from .roster import accessory_text, lineup_combo, lineup_names, lineup_text
 
         names = self._roster_names()
         results = sorted(self.roster_results, key=lambda row: -int(row["damage"]))
         for rank, item in enumerate(results, start=1):
+            stages = item.get("teams") or []
+            if stages:
+                text = "；".join(
+                    f"第 {index} 队 {lineup_names(stage.get('team') or [], names)}"
+                    for index, stage in enumerate(stages, start=1)
+                )
+                operation = " → ".join(
+                    lineup_combo(stage.get("team") or [], stage.get("toggles") or ())
+                    for stage in stages
+                )
+                gear = "；".join(
+                    accessory_text(stage.get("team") or [], stage.get("accessories") or (),
+                                   names, clan_ex_locks=clan_locks)
+                    for stage in stages
+                )
+                tree.insert("", "end", values=(rank, text, operation,
+                                                f"{int(item.get('damage') or 0):,}", gear))
+                continue
             members = item.get("team") or []
             flags = item.get("toggles") or []
             text = lineup_names(members, names)
@@ -1631,7 +1696,7 @@ class App(ttk.Frame):
                 "",
                 "end",
                 values=(rank, text, operation, f"{int(item.get('damage') or 0):,}",
-                        accessory_text(members, item.get("accessories"), names)),
+                        accessory_text(members, item.get("accessories"), names, clan_ex_locks=clan_locks)),
             )
 
         detail = result_table(("combo", "damage", "frames", "result", "gear"), 7)
@@ -1640,7 +1705,7 @@ class App(ttk.Frame):
             ("damage", "伤害", 140),
             ("frames", "战斗帧", 100),
             ("result", "结果", 100),
-            ("gear", "EX 饰品", 330),
+            ("gear", gear_label, 330),
         ):
             detail.heading(key, text=text)
             detail.column(key, width=width, stretch=False, anchor="w")
@@ -1652,6 +1717,21 @@ class App(ttk.Frame):
                 return
             index = tree.index(selection[0])
             item = results[index]
+            stages = item.get("teams") or []
+            if stages:
+                for row in detail.get_children():
+                    detail.delete(row)
+                for stage_index, stage in enumerate(stages, start=1):
+                    members = stage.get("team") or []
+                    flags = stage.get("toggles") or []
+                    gear = accessory_text(members, stage.get("accessories") or (), names,
+                                          clan_ex_locks=clan_locks)
+                    detail.insert("", "end", values=(
+                        f"第 {stage_index} 队 {lineup_combo(members, flags)}",
+                        f"{int(stage.get('damage') or 0):,}", int(stage.get("frames") or 0),
+                        stage.get("result"), gear,
+                    ))
+                return
             team = tuple(int(unit) for unit in (item.get("team") or []))
             if self.session is not None:
                 self._notice("等这次跑完再看。")
@@ -1659,10 +1739,10 @@ class App(ttk.Frame):
             # Tk 变量只能在主线程读：worker 里碰界面变量会抛
             # RuntimeError: main thread is not in main loop（以前「点了一行日志就没反应」就是这个）
             try:
-                settings = self.roster_result_settings or self._roster_settings()
+                settings = result_settings or self._roster_settings()
                 # 这个按钮就是「32 种都试」，不看「每队试 32 种」那个勾选
                 settings = dataclasses.replace(settings, every_combo=True)
-                save = self.roster_source or self.save
+                save = result_save
                 if save is None:
                     raise ValueError("先打开一条轴（结果里的队伍要照抄轴里的角色属性）。")
                 names = self._roster_names()
@@ -1716,7 +1796,7 @@ class App(ttk.Frame):
                         f"{int(score.damage):,}",
                         int(score.frames),
                         result_name(int(score.result)),
-                        accessory_text(probe_team, score.accessories, names),
+                        accessory_text(probe_team, score.accessories, names, clan_ex_locks=clan_locks),
                     ),
                 )
             window.lift()
@@ -1727,12 +1807,11 @@ class App(ttk.Frame):
     def _roster_names(self) -> dict[int, str]:
         names: dict[int, str] = {}
         book = self.roster_book
-        pool = []
         try:
-            pool = self._accessory_pool()
+            units = tuple(dict.fromkeys((*self._accessory_pool(), *self._gear_units())))
         except Exception:  # noqa: BLE001 - 界面还没准备好
-            pool = []
-        for unit in pool:
+            units = ()
+        for unit in units:
             if book is not None:
                 try:
                     names[unit] = book.label(unit)
@@ -1833,10 +1912,91 @@ class App(ttk.Frame):
     def _accessory_pool(self):
         return tuple(dict.fromkeys([*self._pool_ids(), *(u for g in self.roster_groups for u in g.members)]))
 
+    def _gear_units(self):
+        pool = self._accessory_pool()
+        if self.save is not None and (self.roster_current_team_var.get() or not pool):
+            return tuple(self.save.unit_ids)
+        return pool
+
     def _accessory_config(self):
         return dict(accessories=[k for k, var in self.accessory_vars.items() if var.get()],
-                    accessory_locks={u: self.accessory_locks[u] for u in self._accessory_pool()
+                    accessory_locks={u: self.accessory_locks[u] for u in self._gear_units()
                                      if u in self.accessory_locks})
+
+    def _active_gear_config(self):
+        if self.save and self.save.is_clan_battle:
+            return {"clan_ex_locks": {u: self.clan_ex_locks[u] for u in self._gear_units()
+                                      if u in self.clan_ex_locks}}
+        return self._accessory_config()
+
+    def choose_clan_ex(self):
+        from .roster import lineup_order
+        if not self.save or not self.save.is_clan_battle:
+            return
+        if self.roster_book is None:
+            try:
+                self._load_roster_book()
+            except ValueError as exc:
+                self._append_log(str(exc))
+        units = lineup_order(self._gear_units())
+        if not units:
+            self._notice("当前没有可设置 EX 的角色。")
+            return
+        names = self._roster_names()
+        window = tk.Toplevel(self.master)
+        window.title("会战 EX 星级锁定")
+        window.transient(self.master)
+        frame = ttk.Frame(window, padding=12)
+        frame.pack(fill="both", expand=True)
+        labels = [f"{names.get(u, self.save.names.get(u, u))}（{u}）" for u in units]
+        selector = ttk.Combobox(frame, values=labels, state="readonly", width=28)
+        selector.grid(row=0, column=1, columnspan=3, sticky="ew")
+        selector.current(0)
+        ttk.Label(frame, text="角色").grid(row=0, column=0, sticky="w")
+        draft = dict(self.clan_ex_locks)
+        locked = tk.BooleanVar()
+        stars = [tk.IntVar() for _ in range(3)]
+        fields = []
+        current = units[0]
+
+        def enable():
+            for field in fields:
+                field.configure(state="readonly" if locked.get() else "disabled")
+
+        def record():
+            if locked.get():
+                draft[current] = tuple(v.get() for v in stars)
+            else:
+                draft.pop(current, None)
+
+        def select(event=None):
+            nonlocal current
+            if event is not None:
+                record()
+            current = units[selector.current()]
+            locked.set(current in draft)
+            for var, value in zip(stars, draft.get(current, (5, 5, 5))):
+                var.set(value)
+            enable()
+
+        ttk.Checkbutton(frame, text="锁定该角色", variable=locked, command=enable).grid(row=1, column=0, columnspan=4, sticky="w")
+        for i, (label, var) in enumerate(zip(("武器", "防具", "首饰"), stars), 1):
+            ttk.Label(frame, text=label).grid(row=2, column=i)
+            field = ttk.Combobox(frame, textvariable=var, values=tuple(range(-1, 6)), width=5)
+            field.grid(row=3, column=i, padx=4)
+            fields.append(field)
+        ttk.Label(frame, text="-1 不穿戴，0 穿戴零星装备", style="Muted.TLabel").grid(row=4, column=0, columnspan=4, pady=6)
+        def apply():
+            record()
+            self.clan_ex_locks = draft
+            self.save_settings()
+            window.destroy()
+        ttk.Button(frame, text="保存", command=apply).grid(row=5, column=2)
+        ttk.Button(frame, text="取消", command=window.destroy).grid(row=5, column=3)
+        selector.bind("<<ComboboxSelected>>", select)
+        select()
+        self._center_window(window, parent=self.master)
+        window.grab_set()
 
     def _load_accessories(self, config):
         for kind, var in self.accessory_vars.items():
@@ -1844,13 +2004,19 @@ class App(ttk.Frame):
         self.accessory_locks = {int(u): k for u, k in dict(config.get("accessory_locks", ())).items()
                                 if str(u).isdigit() and k in self.accessory_vars}
 
+    def _load_clan_ex(self, config):
+        self.clan_ex_locks = {int(u): tuple(stars) for u, stars in
+                              dict(config.get("clan_ex_locks", ())).items()
+                              if str(u).isdigit() and isinstance(stars, (list, tuple))
+                              and len(stars) == 3 and all(type(s) is int and -1 <= s <= 5 for s in stars)}
+
     def choose_accessories(self):
         from .roster import lineup_order
         if not self.save or self.save.is_clan_battle:
             return
-        units = lineup_order(self._accessory_pool())
+        units = lineup_order(self._gear_units())
         if not units:
-            self._notice("先选择候选角色或添加角色分组。")
+            self._notice("当前没有可设置 EX 的角色。")
             return
         if self.roster_book is None:
             try:
@@ -1881,7 +2047,9 @@ class App(ttk.Frame):
             for col, kind in enumerate(("跟随勾选", *self.accessory_vars), 1):
                 ttk.Radiobutton(rows, text=kind, variable=var, value=kind).grid(row=i, column=col, padx=3)
         def apply():
-            self.accessory_locks = {u: var.get() for u, var in fields.items() if var.get() in self.accessory_vars}
+            updated = {u: value for u, value in self.accessory_locks.items() if u not in fields}
+            updated.update({u: var.get() for u, var in fields.items() if var.get() in self.accessory_vars})
+            self.accessory_locks = updated
             self.save_settings()
             window.destroy()
         bar = ttk.Frame(window, padding=6)
@@ -1896,6 +2064,16 @@ class App(ttk.Frame):
 
         pool = self._accessory_pool() or tuple(self.save.unit_ids if self.save is not None else ())
         groups = [GroupSpec.from_dict(group.to_dict()) for group in self.roster_groups]
+        chain_teams = 1
+        if self.save is not None and self.save.is_labyrinth_boss:
+            chain_teams = {"单队": 1, "两队": 2, "三队": 3}[self.roster_chain_teams_var.get()]
+        screen_settings = {}
+        if chain_teams > 1:
+            for param in mode_registry.CHAIN_SCREEN_PARAMS:
+                value = self._number(self.roster_screen_vars[param.name], param.label, param.low, param.high)
+                screen_settings[param.name] = value
+                if param.name == "chain_shortlist" and value == 0:
+                    break
         return RosterSettings(
             endpoint=endpoint_for(self._port()),
             battle_time=self._number(self.battle_time_var, "战斗秒数", 1, 90),
@@ -1905,9 +2083,14 @@ class App(ttk.Frame):
             timeout=float(self._number(self.timeout_var, "超时秒", 1, 3600, integer=False)),
             pool=pool,
             groups=tuple(groups),
+            test_current_team=bool(self.roster_current_team_var.get()),
+            current_team=tuple(self.save.unit_ids if self.save is not None else ()),
             to_max_attr=bool(self.to_max_attr_var.get()),
             every_combo=bool(self.every_combo_var.get()),
-            **self._accessory_config(),
+            chain_teams=chain_teams,
+            beam_width=self._number(self.roster_beam_width_var, "保留分支", 1, 256),
+            **screen_settings,
+            **self._active_gear_config(),
             verify=bool(self.verify_var.get()),
         )
 
@@ -1950,10 +2133,19 @@ class App(ttk.Frame):
     def _apply_roster_settings(self, settings) -> None:
         self.roster_pool_var.set(",".join(str(unit) for unit in settings.pool))
         self.roster_groups = [group for group in settings.groups]
-        self._load_accessories(settings.to_dict())
+        if self.save and self.save.is_clan_battle:
+            self.clan_ex_locks = dict(settings.clan_ex_locks)
+        else:
+            self._load_accessories(settings.to_dict())
         self._refresh_groups()
         self.to_max_attr_var.set(bool(settings.to_max_attr))
+        self.roster_current_team_var.set(bool(settings.test_current_team))
         self.every_combo_var.set(bool(settings.every_combo))
+        self.roster_chain_teams_var.set({1: "单队", 2: "两队", 3: "三队"}[settings.chain_teams])
+        self.roster_beam_width_var.set(str(settings.beam_width))
+        for key, var in self.roster_screen_vars.items():
+            var.set(str(getattr(settings, key)))
+        self._set_roster_chain_controls(False)
         self.verify_var.set(bool(settings.verify))
         self.battle_time_var.set(str(settings.battle_time))
         self.seed_var.set(str(settings.seed))
@@ -2129,9 +2321,15 @@ class App(ttk.Frame):
         self.result_tree.configure(xscrollcommand=xscroll.set)
         notebook.add(result_tab, text="结果")
 
-        status = ttk.Label(self, textvariable=self.status_var, anchor="w", style="Status.TLabel")
-        status.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        footer = ttk.Frame(self, style="Workspace.TFrame")
+        footer.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        footer.columnconfigure(0, weight=1)
+        status = ttk.Label(footer, textvariable=self.status_var, anchor="w", style="Status.TLabel")
+        status.grid(row=0, column=0, sticky="ew")
         self._hint(status, "当前状态：就绪 / 运行中 / 完成 / 出错。")
+        ttk.Label(footer, text=f"v {__version__}", style="Status.TLabel").grid(
+            row=0, column=1, sticky="e", padx=(12, 0),
+        )
 
     @staticmethod
     def _enable_column_resize(tree):
@@ -2166,9 +2364,9 @@ class App(ttk.Frame):
             "frame": ("可调项", "轮次", "原帧 → 新帧", "决策", "期望伤害（基线 → 本项）", "场次"),
             "ga": ("迭代", "代数", "", "刷新记录", "最高期望伤害", "场次"),
             "anneal": ("迭代", "步数", "", "温度", "最高期望伤害", "场次"),
+            "zero": ("进度", "阵容", "逐刀操作", "", "最高期望伤害", "场次"),
             "cycle": ("模式", "层数", "", "记录", "最高期望伤害", "场次"),
             "roster": ("队伍", "进度", "角色", "操作", "最高期望伤害", "场次"),
-            "zero": ("进度", "阵容", "逐刀操作", "", "最高期望伤害", "场次"),
         }[mode]
         columns = self.result_tree["columns"]
         for col, title in zip(columns, names):
@@ -2236,6 +2434,15 @@ class App(ttk.Frame):
 
     # -------------------------------------------------------------------- axis
 
+    def _drop_axis_files(self, paths) -> None:
+        axis = next((Path(path) for path in paths if Path(path).suffix.lower() == ".xlsx"), None)
+        if axis is None:
+            self._notice("请拖入 PCRCalculator 导出的 .xlsx 时间轴。")
+            return
+        self.open_axis(axis)
+        if sum(Path(path).suffix.lower() == ".xlsx" for path in paths) > 1:
+            self._append_log("一次拖入了多条轴，本次已载入第一条 Excel 文件。")
+
     def ask_axis(self) -> None:
         path = filedialog.askopenfilename(
             title="选择 PCRCalculator 导出的轴",
@@ -2260,7 +2467,7 @@ class App(ttk.Frame):
             return
         self.status_var.set(f"摸轴器：{exe}")
 
-    def open_axis(self, path: Path, *, keep_root: bool = False) -> None:
+    def open_axis(self, path: Path, *, keep_run_group: bool = False) -> None:
         try:
             # 语义 GA 也能吃「只有语义数据」的轴，所以这里不强求帧轴；
             # 切到逐帧搜索时再检查有没有帧。
@@ -2271,15 +2478,16 @@ class App(ttk.Frame):
             return
         self.save = save
         self.axis_dir = save.path.parent
-        if not keep_root or self.output_root is None:
-            self.output_root = save.path.parent
+        if not keep_run_group or self.axis_runs_dir is None:
+            self.axis_runs_dir = self.axis_dir / "runs" / save.path.stem
         self.axis_var.set(str(save.path))
         self.axis_title.set(save.path.name)
         self._draw_axis_overview()
         self.axis_tip.message = str(save.path)
         duration = save.suggested_duration(save.header)
-        self.battle_time_var.set(str(duration))
-        self.seed_var.set(str(save.battle_seed if save.battle_seed is not None else 666))
+        if not keep_run_group:
+            self.battle_time_var.set(str(duration))
+            self.seed_var.set(str(save.battle_seed if save.battle_seed is not None else 666))
         self.axis_info.set(
             f"{'、'.join(save.unit_names)}　｜　{save.boss_label}"
             f"｜建议 {duration} 秒｜种子 {save.battle_seed if save.battle_seed is not None else '未指定'}"
@@ -2361,12 +2569,12 @@ class App(ttk.Frame):
         )
 
     def _out_root(self) -> Path:
-        return (self.output_root or self.axis_dir) / "runs"
+        return self.axis_runs_dir or self.axis_dir / "runs"
 
     def _load_result_axis(self, path: Path) -> None:
         """跑完之后把刚生成的结果轴装进来，方便直接再点一次接着调。"""
         previous = self.status_var.get()
-        self.open_axis(path, keep_root=True)
+        self.open_axis(path, keep_run_group=True)
         if self.save is None or Path(self.save.path) != Path(path):
             return
         self._append_log(f"已自动载入本次结果：{path}（可以直接再点一次开始）")
@@ -2381,6 +2589,73 @@ class App(ttk.Frame):
 
     def _mode_spec(self):
         return mode_registry.get(self._mode())
+
+    def _zero_page_params(self):
+        params = mode_registry.ZERO_PARAMS
+        algorithm = params[0].coerce(self.zero_vars["algorithm"].get())
+        if algorithm == "ga":
+            hidden = {"batch", "initial_temperature", "final_temperature", "beam_width"}
+        elif algorithm == "anchor_beam":
+            hidden = {"population", "islands", "crossover", "mutation",
+                      "initial_temperature", "final_temperature"}
+        else:
+            hidden = {"population", "islands", "crossover", "mutation", "beam_width"}
+        return [p for p in params if p.name in self.zero_vars and p.name not in hidden]
+
+    def _build_zero(self, tab: ttk.Frame) -> None:
+        controls = {}
+        for param in mode_registry.ZERO_PARAMS:
+            if param.name not in self.zero_vars:
+                continue
+            variable = self.zero_vars[param.name]
+            label = ttk.Label(tab, text=param.label)
+            if param.kind == "choice":
+                field = ttk.Combobox(
+                    tab, textvariable=variable, values=[label for _, label in param.choices],
+                    state="readonly", width=12,
+                )
+            else:
+                field = ttk.Entry(tab, textvariable=variable, width=8)
+            self._hint(field, param.tip)
+            controls[param.name] = (label, field)
+
+        def refresh(*_args) -> None:
+            visible = self._zero_page_params()
+            step_label = "搜索代数" if any(p.name == "population" for p in visible) else "搜索轮数"
+            for label, field in controls.values():
+                label.grid_remove()
+                field.grid_remove()
+            for index, param in enumerate(visible):
+                row, side = divmod(index, 2)
+                column = side * 2
+                label, field = controls[param.name]
+                if param.name == "iterations":
+                    label.configure(text=step_label)
+                label.grid(row=row, column=column, sticky="w", pady=2)
+                field.grid(row=row, column=column + 1, sticky="ew", padx=(5, 8), pady=2)
+
+        self.zero_vars["algorithm"].trace_add("write", refresh)
+        refresh()
+
+    def _zero_settings(self):
+        values = {p.name: self.zero_vars[p.name].get() for p in self._zero_page_params()}
+        values.update(
+            battle_time=self.battle_time_var.get(), seed=self.seed_var.get(),
+            samples=self.samples_var.get(), timeout=self.timeout_var.get(), verify=self.verify_var.get(),
+        )
+        spec = mode_registry.get(mode_registry.ZERO)
+        return spec.from_values(values, self.save).with_changes(endpoint=endpoint_for(self._port()))
+
+    def _apply_zero_settings(self, settings) -> None:
+        for param in mode_registry.ZERO_PARAMS:
+            variable = self.zero_vars.get(param.name)
+            if variable is not None:
+                variable.set(param.text(getattr(settings, param.name)))
+        self.battle_time_var.set(str(settings.battle_time))
+        self.seed_var.set(str(settings.seed))
+        self.samples_var.set(str(settings.samples))
+        self.timeout_var.set(str(settings.timeout))
+        self.verify_var.set(settings.verify)
 
     def _ga_settings(self) -> GaSettings:
         return GaSettings(
@@ -2408,11 +2683,13 @@ class App(ttk.Frame):
                 self._number(self.fingerprint_var, "指纹容差", 0, 10 ** 6, integer=False)
             ),
             ga_seed=self._number(self.ga_seed_var, "GA 种子", 0, 2 ** 31 - 1),
-            delay=self._number(self.delay_var, "退避帧数", 1, 600),
+            delay=self._number(self.delay_var, "UB 延迟候选帧数", 0, 600),
             ub_type=_label_value(UB_TYPE_LABELS, self.ub_type_var.get()),
             skill_type=_label_value(SKILL_TYPE_LABELS, self.skill_type_var.get()),
             sequence_type=_label_value(SEQUENCE_TYPE_LABELS, self.sequence_type_var.get()),
             legacy_ub=bool(self.legacy_ub_var.get()),
+            consider_set=bool(self.consider_set_var.get()),
+            consider_auto=bool(self.consider_auto_var.get()),
             own_skill=bool(self.own_skill_var.get()),
             other_skill=bool(self.other_skill_var.get()),
             verify=self.verify_var.get(),
@@ -2448,7 +2725,7 @@ class App(ttk.Frame):
             fingerprint_distance=float(
                 self._number(self.fingerprint_var, "指纹容差", 0, 10 ** 6, integer=False)
             ),
-            delay=self._number(self.anneal_delay_var, "退避帧数", 1, 600),
+            delay=self._number(self.anneal_delay_var, "UB 延迟候选帧数", 0, 600),
             ub_type=_label_value(UB_TYPE_LABELS, self.ub_type_var.get()),
             skill_type=_label_value(SKILL_TYPE_LABELS, self.skill_type_var.get()),
             sequence_type=_label_value(SEQUENCE_TYPE_LABELS, self.sequence_type_var.get()),
@@ -2479,40 +2756,54 @@ class App(ttk.Frame):
             self.items_tree.configure(displaycolumns=("label", "frame"))
         self.items_frame.configure(text="可调项（点击选择）" if key == "frame" else "原轴出手顺序")
         actions = {"frame": "开始调帧", "ga": "开始优化", "anneal": "开始退火", "roster": "开始阵容搜索",
-                   "zero": "开始 0 押", "cycle": "开始循环搜索"}
+                   "zero": "开始低押", "cycle": "开始循环搜索"}
         self.start_button.configure(text=actions[key])
 
     # ------------------------------------------------------- settings storage
 
+    def _parameter_vars(self) -> dict[str, dict[str, tk.Variable]]:
+        return {
+            "job": {
+                "battle_time": self.battle_time_var,
+                "seed": self.seed_var,
+                "passes": self.passes_var,
+                "samples": self.samples_var,
+                "batch_size": self.batch_size_var,
+                "timeout": self.timeout_var,
+                "calc_stats": self.calc_stats_var,
+                "include_boss": self.include_boss_var,
+                "verify": self.verify_var,
+                "only_checked": self.only_checked_var,
+            },
+            "search": {
+                "step": self.step_var,
+                "max_offset": self.max_offset_var,
+                "outer_probes": self.outer_probes_var,
+                "threshold": self.threshold_var,
+                "threshold_mode": self.threshold_mode_var,
+                "peak_tolerance": self.peak_tolerance_var,
+                "chunk": self.chunk_var,
+            },
+        }
+
     def _collect_settings(self) -> dict:
+        parameters = {}
+        for section, variables in self._parameter_vars().items():
+            values = {}
+            for key, var in variables.items():
+                value = var.get()
+                values[key] = value.strip() if isinstance(value, str) else value
+            parameters[section] = values
         return {
             "calculator": self.calculator_var.get().strip(),
             "port": self.port_var.get().strip(),
             "autostart": bool(self.autostart_var.get()),
+            "check_archive": bool(self.check_archive_var.get()),
             "excel": self.axis_var.get().strip(),
             "mode": self._mode(),
             "cycle": {k: v.get() for k, v in self.cycle_vars.items()},
-            "job": {
-                "battle_time": self.battle_time_var.get().strip(),
-                "seed": self.seed_var.get().strip(),
-                "passes": self.passes_var.get().strip(),
-                "samples": self.samples_var.get().strip(),
-                "batch_size": self.batch_size_var.get().strip(),
-                "timeout": self.timeout_var.get().strip(),
-                "calc_stats": self.calc_stats_var.get().strip(),
-                "include_boss": bool(self.include_boss_var.get()),
-                "verify": bool(self.verify_var.get()),
-                "only_checked": bool(self.only_checked_var.get()),
-            },
-            "search": {
-                "step": self.step_var.get().strip(),
-                "max_offset": self.max_offset_var.get().strip(),
-                "outer_probes": self.outer_probes_var.get().strip(),
-                "threshold": self.threshold_var.get().strip(),
-                "threshold_mode": self.threshold_mode_var.get().strip(),
-                "peak_tolerance": self.peak_tolerance_var.get().strip(),
-                "chunk": self.chunk_var.get().strip(),
-            },
+            "zero": {k: v.get() for k, v in self.zero_vars.items()},
+            **parameters,
             "ga": {
                 "population": self.population_var.get().strip(),
                 "generations": self.generations_var.get().strip(),
@@ -2535,6 +2826,8 @@ class App(ttk.Frame):
                 "skill_type": self.skill_type_var.get().strip(),
                 "sequence_type": self.sequence_type_var.get().strip(),
                 "legacy_ub": bool(self.legacy_ub_var.get()),
+                "consider_set": bool(self.consider_set_var.get()),
+                "consider_auto": bool(self.consider_auto_var.get()),
                 "own_skill": bool(self.own_skill_var.get()),
                 "other_skill": bool(self.other_skill_var.get()),
             },
@@ -2553,17 +2846,18 @@ class App(ttk.Frame):
                 "delay": self.anneal_delay_var.get().strip(),
             },
             "roster": {
-            "pool": [int(unit) for unit in self._pool_ids()],
-            "groups": [group.to_dict() for group in self.roster_groups],
-            **self._accessory_config(),
-            "to_max_attr": bool(self.to_max_attr_var.get()),
-            "every_combo": bool(self.every_combo_var.get()),
-            "verify": bool(self.verify_var.get()),
-        },
-            "zero": {
-                "iterations": self.zero_iterations_var.get().strip(),
-                "batch": self.zero_batch_var.get().strip(),
-                "ub_limit": self.zero_ub_limit_var.get().strip(),
+                "pool": [int(unit) for unit in self._pool_ids()],
+                "groups": [group.to_dict() for group in self.roster_groups],
+                "test_current_team": bool(self.roster_current_team_var.get()),
+                "accessories": [kind for kind, var in self.accessory_vars.items() if var.get()],
+                "accessory_locks": dict(self.accessory_locks),
+                "clan_ex_locks": dict(self.clan_ex_locks),
+                "to_max_attr": bool(self.to_max_attr_var.get()),
+                "every_combo": bool(self.every_combo_var.get()),
+                "chain_teams": {"单队": 1, "两队": 2, "三队": 3}[self.roster_chain_teams_var.get()],
+                "beam_width": self.roster_beam_width_var.get().strip(),
+                **{key: var.get().strip() for key, var in self.roster_screen_vars.items()},
+                "verify": bool(self.verify_var.get()),
             },
             "selection": sorted(self.selection),
             "theme": "light" if self.colors is LIGHT else "dark",
@@ -2604,11 +2898,33 @@ class App(ttk.Frame):
         port = str(data.get("port") or DEFAULT_PORT)
         self.port_var.set(port)
         self.autostart_var.set(bool(data.get("autostart", True)))
+        self.check_archive_var.set(bool(data.get("check_archive", True)))
         mode = str(data.get("mode") or mode_registry.FRAME)
         self.mode_var.set(dict(MODES).get(mode, MODES[0][1]))
         self._sync_mode()
+        for section, variables in self._parameter_vars().items():
+            values = data.get(section)
+            if not isinstance(values, dict):
+                continue
+            for key, var in variables.items():
+                value = values.get(key)
+                if value not in (None, ""):
+                    var.set(value)
         for k, v in self.cycle_vars.items():
             v.set((data.get("cycle") or {}).get(k, v.get()))
+        zero = data.get("zero")
+        if isinstance(zero, dict):
+            for param in mode_registry.ZERO_PARAMS:
+                variable = self.zero_vars.get(param.name)
+                value = zero.get(param.name)
+                if variable is None or value in (None, ""):
+                    continue
+                if param.kind == "choice":
+                    try:
+                        value = param.text(param.coerce(value))
+                    except ValueError:
+                        continue
+                variable.set(str(value))
         ga = data.get("ga") or {}
         for var, key in (
             (self.population_var, "population"),
@@ -2645,6 +2961,8 @@ class App(ttk.Frame):
                         break
         for var, key in (
             (self.legacy_ub_var, "legacy_ub"),
+            (self.consider_set_var, "consider_set"),
+            (self.consider_auto_var, "consider_auto"),
             (self.own_skill_var, "own_skill"),
             (self.other_skill_var, "other_skill"),
         ):
@@ -2686,20 +3004,40 @@ class App(ttk.Frame):
                 if isinstance(item, dict)
             ]
             self.to_max_attr_var.set(bool(roster.get("to_max_attr", True)))
+            self.roster_current_team_var.set(bool(roster.get("test_current_team", False)))
             self.every_combo_var.set(bool(roster.get("every_combo", True)))
+            self.roster_chain_teams_var.set({1: "单队", 2: "两队", 3: "三队"}.get(int(roster.get("chain_teams") or 1), "单队"))
+            self.roster_beam_width_var.set(str(roster.get("beam_width") or 16))
+            for key, var in self.roster_screen_vars.items():
+                if roster.get(key) not in (None, ""):
+                    var.set(str(roster[key]))
             self._load_accessories(roster)
-            self.verify_var.set(bool(roster.get("verify", True)))
+            self._load_clan_ex(roster)
+            job = data.get("job")
+            if not isinstance(job, dict) or "verify" not in job:
+                self.verify_var.set(bool(roster.get("verify", True)))
             self._refresh_groups()  # 上次保存的分组要立刻显示出来（不然得先「新建」一次才看得见）
-        zero = data.get("zero")
-        if isinstance(zero, dict):
-            for key, var in (
-                ("iterations", self.zero_iterations_var),
-                ("batch", self.zero_batch_var),
-                ("ub_limit", self.zero_ub_limit_var),
-            ):
-                value = zero.get(key)
+
+    def _restore_startup_axis(self, data: dict, excel: Path | None) -> None:
+        last_file = data.get("excel")
+        last_axis = Path(last_file) if isinstance(last_file, str) and last_file else None
+        if excel is None:
+            if last_axis is None or not last_axis.is_file():
+                return
+            excel = last_axis
+        self.open_axis(excel)
+        if self.save is None or last_axis is None or excel.resolve() != last_axis.resolve():
+            return
+        job = data.get("job")
+        if isinstance(job, dict):
+            for key, var in (("battle_time", self.battle_time_var), ("seed", self.seed_var)):
+                value = job.get(key)
                 if value not in (None, ""):
-                    var.set(str(value))
+                    var.set(value)
+        selection = data.get("selection")
+        if isinstance(selection, list):
+            self.selection.intersection_update(key for key in selection if isinstance(key, str))
+            self.refresh_items()
 
     # -------------------------------------------------------------------- run
 
@@ -2751,8 +3089,10 @@ class App(ttk.Frame):
                 settings = self._ga_settings()
             elif mode == mode_registry.ANNEAL:
                 settings = self._anneal_settings()
+            elif mode == mode_registry.ZERO:
+                settings = self._zero_settings()
             elif mode == mode_registry.ROSTER:
-                if not self._accessory_pool():
+                if not self._accessory_pool() and not self.roster_current_team_var.get():
                     raise ValueError("先在「候选角色」里挑人（或点「选择角色…」）。")
                 settings = self._roster_settings()
             elif mode == mode_registry.CYCLE:
@@ -2760,8 +3100,6 @@ class App(ttk.Frame):
                 for k in ("battle_time", "seed", "samples", "batch_size", "timeout"):
                     values[k] = getattr(self, k + "_var").get()
                 settings = dataclasses.replace(spec.from_values(values, self.save), endpoint=endpoint_for(self._port()))
-            elif mode == mode_registry.ZERO:
-                settings = self._zero_settings()
             else:
                 # 以后新接的模式：界面不熟它，就用它声明的默认值。
                 settings = spec.from_values(spec.defaults(), self.save)
@@ -2771,12 +3109,17 @@ class App(ttk.Frame):
         except ValueError as exc:
             self._report_error(str(exc))
             return
-        run_dir = Path(run_dir) if run_dir else timestamp_dir(self._out_root(), self.save.path.stem)
-        run_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            run_dir = Path(run_dir) if run_dir else timestamp_dir(self._out_root(), spec.label)
+            run_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._report_error(f"无法创建运行目录：\n{exc}")
+            return
         self.last_run_dir = run_dir
         self._open_log_file(run_dir / "log.txt")
         self._append_log(f"运行目录 {run_dir}")
         self._append_log(f"优化模式 {spec.label}；接口 {getattr(settings, 'endpoint', endpoint_for(self._port()))}")
+        self._check_server_archive()
         if targets:
             self._append_log(f"将测 {len(targets)} 项；{settings.search.describe()}")
         for line in spec.plan(self.save, settings):
@@ -2785,7 +3128,7 @@ class App(ttk.Frame):
             extra: dict = {}
             if mode == mode_registry.ROSTER and self.roster_book is not None:
                 extra["names"] = {
-                    unit: self.roster_book.label(unit) for unit in settings.pool
+                    unit: self.roster_book.label(unit) for unit in settings.candidate_pool
                 }
             self.session = spec.open_session(
                 self.save, settings, run_dir, log=self._log, resume_state=resume_state, **extra,
@@ -2800,21 +3143,21 @@ class App(ttk.Frame):
         self.output.select(self.log_tab)
         self._result_columns(mode)
         self.shown_team = ()
-        self.shown_zero = ()
+        self.shown_zero = None
         self.result_tree.delete(*self.result_tree.get_children())
         total = len(targets) * max(1, int(getattr(settings, "job", settings).passes)) if targets else 1
         if mode == mode_registry.GA:
             total = int(getattr(settings, "generations", 1))
         elif mode == mode_registry.ANNEAL:
             total = int(getattr(settings, "iterations", 1)) * max(1, int(getattr(settings, "restarts", 1) or 1))
+        elif mode == mode_registry.ZERO:
+            total = self.session.job.rounds_total
         elif mode == mode_registry.ROSTER:
             from .roster import team_count
 
             total = max(1, team_count(settings))
         elif mode == mode_registry.CYCLE:
-            total = settings.depth
-        elif mode == mode_registry.ZERO:
-            total = max(1, int(settings.iterations) + 1)
+            total = settings.depth or settings.polish_stalls
         self.progress.configure(maximum=max(total, 1), value=0)
         self._set_running(True)
         self.status_var.set(f"运行中…（{spec.label}）")
@@ -2837,24 +3180,54 @@ class App(ttk.Frame):
             except Exception:  # noqa: BLE001 - closing must not mask the result
                 pass
 
+    def _check_server_archive(self) -> None:
+        """Check/update archive data on the GUI thread before a server launch."""
+        if self.hosted is None or not self.check_archive_var.get():
+            return
+        server_path, gui_path = archive_paths(self.hosted.executable)
+        valid, message = compare_archives(server_path, gui_path)
+        if not valid:
+            self._append_log(message)
+            return
+        if "一致" in message:
+            self._append_log(message)
+            return
+        if port_open(self.hosted.port):
+            self._append_log(f"检测到 server 存档版本不一致（{message}），当前复用已运行的 server，不弹窗也不更新。")
+            return
+        update = messagebox.askyesno(
+            TITLE,
+            "检测到sever存档版本不一致，是否更新sever存档",
+            parent=self.master,
+        )
+        if not update:
+            self._append_log(f"检测到 server 存档版本不一致（{message}），已取消更新，将直接启动 server。")
+            return
+        try:
+            update_server_archive(server_path, gui_path)
+        except (OSError, ValueError) as exc:
+            self._append_log(f"更新 server 存档失败，将继续启动 server：{exc}")
+            return
+        self._append_log("已按外部 GUI 存档更新 server 存档中已有的字段。")
+
     def stop(self) -> None:
         if self.session is None:
             return
         self.session.cancel()
         self.stop_button.configure(state="disabled")
-        self.status_var.set("收到停止请求：正在收尾，不会写回任何帧…")
-        self._append_log("收到停止请求：正在收尾，不会写回任何帧。")
+        self.status_var.set("收到停止请求：正在保存当前最高结果…")
+        self._append_log("收到停止请求：正在保存当前最高结果。")
 
     def on_close(self) -> None:
         """Closing the window mid-run must not silently swallow a half-done search."""
         if self.session is not None:
             if not messagebox.askyesno(
                 TITLE,
-                f"{self._mode_spec().label}正在运行。\n关闭窗口会直接退出（不会写回任何帧，已完成项留在 state.json）。\n现在停止并退出吗？",
+                f"{self._mode_spec().label}正在运行。\n关闭窗口会保存停止前的最高结果并保留 state.json。\n现在停止并退出吗？",
             ):
                 return
             self.session.cancel()
-            self._append_log("关闭窗口：已请求停止，不写回任何帧。")
+            self._append_log("关闭窗口：已请求停止，正在保存当前最高结果。")
             if self.worker is not None:
                 self.worker.join(timeout=5.0)
         self.save_settings()
@@ -2881,29 +3254,41 @@ class App(ttk.Frame):
                 self.roster_result_settings = session.settings
             semantic = getattr(job, "history", None) is not None
             roster = getattr(job, "teams_total", None) is not None
-            zero = getattr(job, "rounds_total", None) is not None
             if code == CANCELLED:
-                self.status_var.set("已中断：没有写回任何帧（可在运行目录里续跑）")
+                workbook = getattr(session, "workbook", None) if session else None
+                if workbook is not None and Path(workbook).is_file():
+                    self.status_var.set(f"已停止，最高结果已保存：{Path(workbook).name}")
+                    if not roster:
+                        self._load_result_axis(Path(workbook))
+                else:
+                    self.status_var.set("已停止（可在运行目录里续跑）")
             elif code == OK:
                 if roster:
-                    from .roster import lineup_combo
+                    from .roster import lineup_combo, lineup_names
 
                     team = tuple(int(unit) for unit in (summary.get("best_team") or ()))
                     toggles = tuple(summary.get("best_toggles") or ())
+                    chain = summary.get("best_chain") or []
+                    if chain:
+                        teams_text = "；".join(
+                            f"第 {index} 队 {lineup_names(item['team'], self._roster_names())}"
+                            for index, item in enumerate(chain, start=1)
+                        )
+                        combo = " → ".join(lineup_combo(item["team"], item["toggles"])
+                                            for item in chain)
+                    else:
+                        teams_text = lineup_names(team, self._roster_names()) if team else "—"
+                        combo = lineup_combo(team, toggles) if toggles and team else "—"
                     self.status_var.set(
                         f"完成：排了 {int(summary.get('teams_done', 0))}/{int(summary.get('teams_total', 0))} 支队伍"
                         f"（{int(summary.get('battles', 0))} 场），最优 {int(summary.get('final', 0)):,}"
-                        f"（{lineup_combo(team, toggles) if toggles and team else '—'}）"
-                    )
-                elif zero:
-                    best = summary.get("best") or {}
-                    rounds_done = max(0, int(summary.get("rounds_done", 0)) - 1)
-                    self.status_var.set(
-                        f"完成：退火了 {rounds_done}/{int(summary.get('iterations', 0))} 轮"
-                        f"（{int(summary.get('battles', 0))} 场），最优 {int(float(best.get('damage') or 0)):,}"
+                        f"（{teams_text}；{combo}）"
                     )
                 elif summary.get("mode") == "cycle":
                     self.status_var.set(f"循环搜索完成，最高期望伤害 {summary['final']:,.0f}")
+                elif summary.get("mode") == mode_registry.ZERO:
+                    best = summary.get("best") or {}
+                    self.status_var.set(f"低押完成，最高期望伤害 {float(best.get('damage') or 0):,.0f}")
                 elif semantic:
                     settings = getattr(session, "settings", None) if session else None
                     planned = int(
@@ -2921,7 +3306,7 @@ class App(ttk.Frame):
                     self.status_var.set(
                         f"完成：写回 {int(getattr(job, 'written', 0))} 项，结果轴已生成"
                     )
-                if not zero and (not roster or not session.save.is_clan_battle):
+                if not roster or not session.save.is_clan_battle:
                     workbook = getattr(session, "workbook", None) if session else None
                     if workbook is not None and Path(workbook).is_file():
                         self._load_result_axis(Path(workbook))
@@ -2935,19 +3320,31 @@ class App(ttk.Frame):
     def _pump(self) -> None:
         if not self.master.winfo_exists():
             return
-        while True:
+        deadline = time.monotonic() + PUMP_BUDGET_MS / 1000
+        processed = 0
+        log_batch: list[str] = []
+
+        def flush_logs() -> None:
+            if log_batch:
+                self._append_logs(log_batch)
+                log_batch.clear()
+
+        # 控制消息单独排队，不能被高频日志挤在队尾。
+        while processed < PUMP_MAX_EVENTS and time.monotonic() < deadline:
             try:
                 kind, payload = self.events.get_nowait()
             except queue.Empty:
                 break
+            processed += 1
             try:
-                if kind == "log":
-                    self._append_log(payload)
+                if kind == "log":  # 兼容仍直接投递到旧队列的调用方
+                    log_batch.append(str(payload))
                 elif kind == "done":
                     self._on_finished(int(payload))
                 elif kind == "error":
-                    self._append_log(f"[error] {payload}")
+                    log_batch.append(f"[error] {payload}")
                     self.status_var.set("出错：见日志")
+                    flush_logs()
                     self._report_error(f"{self._mode_spec().label}过程中出错：\n{payload}")
                     self._on_finished(-1)
                 elif kind == "icons":
@@ -2963,33 +3360,60 @@ class App(ttk.Frame):
                     for refresh in self._icon_refresh:
                         refresh()
                     self.icon_status.configure(text=f"图标包：已导入 {payload} 个")
-                    self._append_log(f"图标包：已导入 {payload} 个图标到 {_icon_dir_text()}")
+                    log_batch.append(f"图标包：已导入 {payload} 个图标到 {_icon_dir_text()}")
                 elif kind == "probe":
                     fill = getattr(self, "_probe_fill", None)
                     if callable(fill):
                         fill(payload)
                     self.status_var.set("已列出这队的 32 种组合")
                 elif kind == "probe_error":
-                    self._append_log(f"[error] 试这队失败：{payload}")
+                    log_batch.append(f"[error] 试这队失败：{payload}")
+                    flush_logs()
                     self._report_error(f"试这队失败：\n{payload}")
                 elif kind == "icons_error":
                     self.icon_status.configure(text="图标包：导入失败")
-                    self._append_log(f"[error] 导入图标包失败：{payload}")
+                    log_batch.append(f"[error] 导入图标包失败：{payload}")
+                    flush_logs()
                     self._report_error(f"导入图标包失败：\n{payload}")
             except Exception as exc:  # noqa: BLE001 - keep the window alive
                 self.status_var.set(f"界面更新出错：{exc}")
+        while processed < PUMP_MAX_EVENTS and time.monotonic() < deadline:
+            try:
+                log_batch.append(self.log_events.get_nowait())
+            except queue.Empty:
+                break
+            processed += 1
+        flush_logs()
         if self.session is not None:
             try:
                 self._refresh_progress(self.session.job)
             except Exception as exc:  # noqa: BLE001 - never stop the pump
                 self.status_var.set(f"界面更新出错：{exc}")
-        self.after(PUMP_MS, self._pump)
+        # 有积压时尽快继续小批量处理，空闲时恢复较低频率，避免无意义唤醒。
+        delay = PUMP_ACTIVE_MS if not self.events.empty() or not self.log_events.empty() else PUMP_MS
+        self.after(delay, self._pump)
+
+    @staticmethod
+    def _battle_counter(job, completed: int) -> str:
+        client = job.__dict__.get("_client") or job.__dict__.get("client")
+        submitted = int(getattr(client, "submitted_battles", completed))
+        pending = int(getattr(client, "pending_battles", 0))
+        return f"场次 {completed} / 已提交 {submitted} / 处理中 {pending}"
 
     def _refresh_progress(self, job) -> None:
         if type(job).__name__ == "CycleJob":
-            self.progress.configure(value=len(job.history))
             best = f"{job.best.metric:,.0f}" if job.best else "—"
-            self.counter_label.configure(text=f"已完成 {len(job.history)} 层 / {job.simulations} 场 / 最优 {best}")
+            battles = self._battle_counter(job, job.simulations)
+            self.status_var.set(f"运行中…（循环搜索：{job.progress_stage}）")
+            if job.settings.depth == 0:
+                rounds = len(job.polish_history)
+                stalls = next((i for i, entry in enumerate(reversed(job.polish_history))
+                               if entry["gain"] > 0), rounds)
+                self.progress.configure(value=stalls)
+                self.counter_label.configure(text=f"已精调 {rounds} 轮 / {battles} / 最优 {best}")
+                return
+            self.progress.configure(value=len(job.history))
+            self.counter_label.configure(text=f"已完成 {len(job.history)} 层 / {battles} / 最优 {best}")
             while self.shown_history < len(job.history):
                 entry = job.history[self.shown_history]
                 self.shown_history += 1
@@ -2999,7 +3423,7 @@ class App(ttk.Frame):
         if getattr(job, "teams_total", None) is not None:  # 阵容搜索：一支一支队伍地排
             self._refresh_roster_progress(job)
             return
-        if getattr(job, "rounds_total", None) is not None:  # 0 押轴：退火一轮一轮推进
+        if getattr(job, "rounds_total", None) is not None:
             self._refresh_zero_progress(job)
             return
         items = getattr(job, "items", None)
@@ -3022,7 +3446,8 @@ class App(ttk.Frame):
             return
         self.progress.configure(value=min(len(items), int(float(self.progress["maximum"]))))
         self.counter_label.configure(
-            text=f"写回 {job.written} / 跳过 {job.skipped} / 失败 {job.failed} / 场次 {job.battles}"
+            text=f"写回 {job.written} / 跳过 {job.skipped} / 失败 {job.failed} / "
+                 f"{self._battle_counter(job, job.battles)}"
         )
         while self.shown_results < len(items):
             item = items[self.shown_results]
@@ -3039,51 +3464,59 @@ class App(ttk.Frame):
 
     def _refresh_roster_progress(self, job) -> None:
         """阵容搜索：进度按「排完几支队伍」，最优阵容变了就往结果页补一行。"""
+        from .roster import lineup_combo, lineup_names, lineup_text
+
         total = int(getattr(job, "teams_total", 0) or 0)
         done = int(getattr(job, "teams_done", 0) or 0)
-        self.progress.configure(value=min(done, int(float(self.progress["maximum"]))))
+        self.progress.configure(maximum=max(1, total), value=done)
         best = getattr(job, "best_score", None)
         counter = f"队伍 {done}/{total} / 场次 {getattr(job, 'battles_done', 0)}"
-        team = tuple(int(unit) for unit in (getattr(job, "best_team", None) or ()))
+        chain = getattr(job, "best_chain", None)
+        if chain:
+            team = tuple(unit for item in chain for unit in item["team"])
+            team_label = "；".join(
+                f"第 {index} 队 {lineup_names(item['team'], getattr(job, 'names', None))}"
+                for index, item in enumerate(chain, start=1)
+            )
+            operation = " → ".join(
+                lineup_combo(item["team"], item["toggles"])
+                for item in chain
+            )
+        else:
+            team = tuple(int(unit) for unit in (getattr(job, "best_team", None) or ()))
+            team_label = lineup_names(team, getattr(job, "names", None)) if team else ""
+            operation = lineup_text(team, best.toggles, getattr(job, "names", None)) if best and team else ""
         if best is not None:
             counter += f" / 最优 {float(best.damage):,.0f}"
             if team and team != self.shown_team:
-                from .roster import lineup_text, lineup_names
-
                 self.shown_team = team
-                names = getattr(job, "names", None) or {}
                 self.result_tree.insert("", "end", values=(
                     f"第 {done} 支队伍", f"{done}/{total}",
-                    lineup_names(team, names),
-                    lineup_text(team, best.toggles, names),
+                    team_label,
+                    operation,
                     f"{float(best.damage):,.0f}", getattr(job, "battles_done", ""),
                 ))
         self.counter_label.configure(text=counter)
 
     def _refresh_zero_progress(self, job) -> None:
-        """0 押轴：进度按退火轮数走，最优方案每刷新一次就往结果页补一行。"""
-        total = int(getattr(job, "rounds_total", 0) or 0)
-        done = int(getattr(job, "rounds_done", 0) or 0)
-        self.progress.configure(value=min(done, int(float(self.progress["maximum"]))))
-        best = getattr(job, "best", None)
-        counter = f"退火 {done}/{total} 轮 / 场次 {getattr(job, 'battles_done', 0)}"
-        if best is not None:
-            counter += f" / 最优 {float(best.damage):,.0f}"
-            plan = tuple(tuple(bool(flag) for flag in row) for row in getattr(best, "plan", ()))
-            key = best.steps or plan
-            if key and key != getattr(self, "shown_zero", ()):
-                from .roster import lineup_names
-                from .zero import plan_text
+        from .roster import lineup_names
+        from .zero import plan_text
 
+        unit = "代" if job.settings.algorithm == "ga" else "轮"
+        done = max(0, job.rounds_done - 1)
+        total = job.settings.iterations
+        self.progress.configure(value=min(job.rounds_done, job.rounds_total))
+        counter = f"{done}/{total} {unit} / 场次 {job.battles_done}"
+        best = job.best
+        if best is not None:
+            counter += f" / 最优 {best.damage:,.0f}"
+            key = (best.damage, best.steps or best.plan)
+            if key != self.shown_zero:
                 self.shown_zero = key
-                units = tuple(getattr(job, "units", ()) or ())
-                names = getattr(job, "names", None) or {}
                 self.result_tree.insert("", "end", values=(
-                    f"{done}/{total}",
-                    lineup_names(units, names) if units else "",
-                    "；".join(best.steps) if best.steps else plan_text(plan), "",
-                    f"{float(best.damage):,.0f}",
-                    getattr(job, "battles_done", ""),
+                    f"{done}/{total}", lineup_names(job.units, job.names),
+                    "；".join(best.steps) if best.steps else plan_text(best.plan), "",
+                    f"{best.damage:,.0f}", job.battles_done,
                 ))
         self.counter_label.configure(text=counter)
 
@@ -3113,7 +3546,7 @@ class App(ttk.Frame):
     # ------------------------------------------------------------------ output
 
     def _log(self, message: str) -> None:
-        self.events.put(("log", message))
+        self.log_events.put(str(message))
         if self.log_file is not None:
             try:
                 self.log_file.write(f"{message}\n")
@@ -3134,9 +3567,14 @@ class App(ttk.Frame):
         self.status_var.set("出错：见日志")
 
     def _append_log(self, message: str) -> None:
+        self._append_logs([str(message)])
+
+    def _append_logs(self, messages: list[str]) -> None:
+        if not messages:
+            return
         follow = self.log_text.yview()[1] >= 0.999 or not self.log_text.winfo_ismapped()
         self.log_text.configure(state="normal")
-        self.log_text.insert("end", f"{message}\n")
+        self.log_text.insert("end", "".join(f"{message}\n" for message in messages))
         if int(self.log_text.index("end-1c").split(".")[0]) > self.LOG_LIMIT:
             self.log_text.delete("1.0", f"{self.LOG_LIMIT // 4}.0")
         if follow:
@@ -3197,8 +3635,10 @@ class App(ttk.Frame):
                 return
             state = read_json(run_dir / STATE) if (run_dir / STATE).is_file() else None
             self.open_axis(excel)
-            if self.save is None:
+            if self.save is None or self.save.path != excel:
                 return
+            if run_dir.parent.parent.name.casefold() == "runs":
+                self.axis_runs_dir = run_dir.parent
             key = str(config.get("mode") or mode_registry.FRAME)
             spec = mode_registry.get(key)
             self.mode_var.set(dict(MODES).get(key, spec.label))
@@ -3215,13 +3655,14 @@ class App(ttk.Frame):
                 from .anneal import AnnealSettings
 
                 self._apply_anneal_settings(AnnealSettings.from_dict(config.get("settings") or {}))
+            elif key == mode_registry.ZERO:
+                from .zero import ZeroSettings
+
+                self._apply_zero_settings(ZeroSettings.from_dict(config.get("settings") or {}))
             elif key == mode_registry.ROSTER:
                 from .roster import RosterSettings
 
                 self._apply_roster_settings(RosterSettings.from_dict(config.get("settings") or {}))
-            elif key == mode_registry.ZERO:
-                from .zero import ZeroSettings
-                self._apply_zero_settings(ZeroSettings.from_dict(config.get("settings") or {}))
             else:
                 settings = JobSettings.from_dict(config.get("settings") or {})
                 search = SearchSettings.from_dict(config.get("search") or {})
@@ -3288,6 +3729,8 @@ class App(ttk.Frame):
         self.skill_type_var.set(_label_of(SKILL_TYPE_LABELS, settings.skill_type))
         self.sequence_type_var.set(_label_of(SEQUENCE_TYPE_LABELS, settings.sequence_type))
         self.legacy_ub_var.set(bool(settings.legacy_ub))
+        self.consider_set_var.set(bool(settings.consider_set))
+        self.consider_auto_var.set(bool(settings.consider_auto))
         self.own_skill_var.set(bool(settings.own_skill))
         self.other_skill_var.set(bool(settings.other_skill))
         self.verify_var.set(bool(settings.verify))
@@ -3317,12 +3760,35 @@ class App(ttk.Frame):
 
     def _set_running(self, running: bool) -> None:
         state = "disabled" if running or self.save is None else "normal"
+        clan = self.save is not None and self.save.is_clan_battle
+        for widget in self.normal_ex_widgets:
+            if self.save and not clan:
+                widget.grid()
+            else:
+                widget.grid_remove()
+        if clan:
+            self.clan_ex_button.grid()
+        else:
+            self.clan_ex_button.grid_remove()
+        self.clan_ex_button.configure(state=state)
         for control in self.accessory_controls:
             control.configure(state="normal" if self.save and not self.save.is_clan_battle and not running else "disabled")
         self.start_button.configure(state=state)
         self.stop_button.configure(state="normal" if running else "disabled")
+        self._set_roster_chain_controls(running)
         self.open_dir_button.configure(state="disabled" if running else "normal")
         self.open_report_button.configure(state="disabled" if running else "normal")
+
+    def _set_roster_chain_controls(self, running: bool) -> None:
+        enabled = bool(self.save and self.save.is_labyrinth_boss and not running)
+        self.roster_chain_count.configure(state="readonly" if enabled else "disabled")
+        params_enabled = enabled and self.roster_chain_teams_var.get() != "单队"
+        state = "normal" if params_enabled else "disabled"
+        self.roster_beam_width_entry.configure(state=state)
+        shortlist = self.roster_screen_vars["chain_shortlist"].get().strip()
+        for key, field in self.roster_screen_entries.items():
+            field_enabled = params_enabled and (key == "chain_shortlist" or shortlist not in ("", "0"))
+            field.configure(state="normal" if field_enabled else "disabled")
 
 
 def _fit_window(root: tk.Tk) -> None:
@@ -3376,14 +3842,17 @@ def main(argv: list[str] | None = None) -> int:
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("PcrTimelineTester.Desktop")
     try:
-        root = tk.Tk()
-    except tk.TclError as exc:
+        from tkinterdnd2 import TkinterDnD
+
+        root = TkinterDnD.Tk()
+    except (tk.TclError, RuntimeError) as exc:
         print(f"无法打开图形界面：{exc}（日志：{log_path}）", file=sys.stderr)
         return 1
     root.title(TITLE)
     _set_window_icon(root)
     root.minsize(880, GEOMETRY_HINT[1])
     app = App(root, args.excel)
+    _enable_axis_drop(root, app._drop_axis_files)
     globals()["_LAST_APP"] = app  # 崩溃处理器要用它把错误写进界面日志
     root.protocol("WM_DELETE_WINDOW", app.on_close)
     _fit_window(root)

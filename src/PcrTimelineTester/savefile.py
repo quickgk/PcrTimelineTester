@@ -308,6 +308,10 @@ class SaveFile:
         return bool(self.enemy_ids and self.enemy_ids[0] // 10_000_000 == 77)
 
     @property
+    def is_labyrinth_boss(self) -> bool:
+        return self.is_labyrinth and self.group.get("labyrinthBossType") == 3
+
+    @property
     def unit_count(self) -> int:
         return len(self.players)
 
@@ -316,7 +320,7 @@ class SaveFile:
 
     def suggested_duration(self, *names: str) -> int:
         """Battle seconds implied by the axis name ("尾刀 35s" 之类), else 90."""
-        for text in (*names, self.raw.get("timeLineName"), self.raw.get("detail")):
+        for text in (*names, self.path.name, self.raw.get("timeLineName"), self.raw.get("detail")):
             if not isinstance(text, str):
                 continue
             match = DURATION.search(text)
@@ -349,11 +353,21 @@ class SaveFile:
             "IsTalentQuest": bool(is_talent),
             "ToMaxUnitAttr": False,
             "IsGuildBattle": True,
+            "IsAutoMode": bool(group.get("useAutoMode", False)),
+            "IsSetMode": bool(group.get("useSetMode", False)),
             "BattleTime": battle_time,
             "WaveGroupId": integer(group.get("waveGroupId", 0), "waveGroupId"),
             "SetToggles": [],
             "NeedOnceResult": False,
+            "UsePlayerSettingHP": bool(group.get("usePlayerSettingHP", False)),
+            "PlayerSetingHP": integer(group.get("playerSetingHP", 0), "playerSetingHP", 0),
         }
+        if group.get("bossHpByEnemyId") is not None:
+            overrides = object_fields(group["bossHpByEnemyId"], "bossHpByEnemyId")
+            context["BossHpByEnemyId"] = {
+                integer(int(enemy_id), "enemy_id", 1): integer(hp, f"bossHpByEnemyId[{enemy_id}]", 0)
+                for enemy_id, hp in overrides.items()
+            }
         for field_name in EVENT_FIELDS:
             saved_name = field_name[0].lower() + field_name[1:]
             if group.get(saved_name) is not None:
@@ -458,7 +472,8 @@ def write_tuned_save(
     sequence: tuple[int, ...] | None = None,
     sheet_name: str = SUMMARY_SHEET,
     expected_damage: float | None = None,
-    auto_mode: bool = False,
+    auto_mode: bool | None = None,
+    set_mode: bool | None = None,
 ) -> None:
     """Write a fresh importable workbook with the tuned axis.
 
@@ -471,8 +486,8 @@ def write_tuned_save(
     group = raw["playerGroupData"]
     axis = [list(row) for row in frames]
     group["UBExecTimeData"] = axis
-    group["useAutoMode"] = auto_mode
-    group["useSetMode"] = False
+    group["useAutoMode"] = bool(group.get("useAutoMode", False) if auto_mode is None else auto_mode)
+    group["useSetMode"] = bool(group.get("useSetMode", False) if set_mode is None else set_mode)
     if semantic is not None:
         group["SemanUBExecTimeData"] = [list(lane) for lane in semantic]
         group["SemanUBSequenceData"] = list(sequence) if sequence is not None else []
@@ -486,7 +501,8 @@ def write_tuned_save(
     raw["UBExecTime"] = axis
     raw["currentRandomSeed"] = battle_seed
     raw["totalDamage"] = int(damage)
-    raw["exceptDamage"] = round(expected_damage / 10000) if expected_damage is not None else 0
+    # PCRCalculator 的整型 expectedDamage / 10000 会先截去万位以下的数值。
+    raw["exceptDamage"] = int(expected_damage) // 10000 if expected_damage is not None else 0
     raw["backDamage"] = 0
     raw.pop("uBDetails", None)
     encoded = base64.b64encode(gzip.compress(json.dumps(raw, ensure_ascii=False).encode())).decode()

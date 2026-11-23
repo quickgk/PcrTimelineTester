@@ -57,6 +57,12 @@ def test_duration_comes_from_the_axis_name(tmp_path, five_rows) -> None:
     assert make_save(tmp_path, five_rows, name="全程").suggested_duration() == 90
 
 
+def test_duration_comes_from_the_workbook_filename(tmp_path, five_rows) -> None:
+    raw = timeline_raw(five_rows, name="已保存轴")
+    save = read_save(write_save(tmp_path / "黎明尾刀85s.xlsx", raw))
+    assert save.suggested_duration(save.header) == 85
+
+
 def test_request_context(tmp_path, five_rows) -> None:
     context = make_save(tmp_path, five_rows).request_context(battle_time=35, battle_seed=1234)
     assert context["BattleTime"] == 35
@@ -64,10 +70,21 @@ def test_request_context(tmp_path, five_rows) -> None:
     assert context["GuildEnemyList"] == [800100]
     assert context["EnemyList"] == []
     assert context["SetToggles"] == []
+    assert context["IsAutoMode"] is False
+    assert context["IsSetMode"] is False
     assert context["Settings"]["RandomSeed"] == 1234
     assert context["Settings"]["UseFixedRandomSeed"] is True
     assert len(context["PlayerList"]) == 5
     assert context["PlayerList"][0]["unitId"] == 1001
+
+
+def test_request_context_preserves_saved_auto_and_set_modes(tmp_path, five_rows) -> None:
+    raw = timeline_raw(five_rows)
+    raw["playerGroupData"].update(useAutoMode=True, useSetMode=True)
+    save = read_save(write_save(tmp_path / "模式.xlsx", raw))
+    context = save.request_context(battle_time=90, battle_seed=666)
+    assert context["IsAutoMode"] is True
+    assert context["IsSetMode"] is True
 
 
 def test_request_preserves_saved_connect_ranks(tmp_path, five_rows) -> None:
@@ -111,7 +128,7 @@ def test_write_tuned_save_is_a_new_importable_workbook(tmp_path, five_rows) -> N
     tuned = [[480.0, 1000.0], [500.0, 1100.0], [600.0, 1200.0], [700.0, 1300.0], [800.0, 1400.0]]
     target = tmp_path / "调帧结果.xlsx"
     write_tuned_save(
-        target, save, tuned, battle_seed=666, damage=1234567,
+        target, save, tuned, battle_seed=666, damage=1234567, expected_damage=534326855,
         summary=[["PCR 调帧结果", str(save.path)], ["项", "原帧 → 新帧", "伤害"]],
     )
     reread = read_save(target)
@@ -119,6 +136,7 @@ def test_write_tuned_save_is_a_new_importable_workbook(tmp_path, five_rows) -> N
     assert reread.group["useSemanMode"] is False
     assert reread.group["useSequenceUB"] is False
     assert reread.raw["totalDamage"] == 1234567
+    assert reread.raw["exceptDamage"] == 53432
     assert reread.raw["UBExecTime"] == tuned
     assert reread.group["timeLineData"]["RandomSeed"] == 666
     workbook = load_workbook(target)
@@ -131,6 +149,17 @@ def test_write_tuned_save_is_a_new_importable_workbook(tmp_path, five_rows) -> N
         workbook.close()
     # 原文件没有被改动
     assert save.frames == five_rows
+
+
+def test_write_tuned_save_preserves_saved_auto_and_set_modes(tmp_path, five_rows) -> None:
+    raw = timeline_raw(five_rows)
+    raw["playerGroupData"].update(useAutoMode=True, useSetMode=True)
+    save = read_save(write_save(tmp_path / "模式轴.xlsx", raw))
+    target = tmp_path / "调帧结果.xlsx"
+    write_tuned_save(target, save, five_rows, battle_seed=666, damage=1, summary=[["复核"]])
+    tuned = read_save(target)
+    assert tuned.group["useAutoMode"] is True
+    assert tuned.group["useSetMode"] is True
 
 
 def test_rejects_wrong_character_count(tmp_path) -> None:

@@ -192,10 +192,11 @@ def test_effect_events_and_same_frame_order():
     from PcrTimelineTester.frames import build_targets
     frames = [[501.001], [501], [], [], []]
     targets = build_targets(frames, list(range(5)))
-    events = effect_frames({"HitTraceEvents": [{"SourceUnitId": 0, "Frame": 505}],
+    events = effect_frames({"HitTraceEvents": [{"SourceUnitId": 0, "Frame": 505},
+                                               {"SourceUnitId": 999, "TargetUnitId": 1, "Frame": 495}],
                             "BuffDebuffEvents": [{"TargetUnitId": 1, "StartFrame": 400, "EndFrame": 490}],
                             "BossDefEvents": [{"Frame": 510}]}, list(range(5)))
-    assert events[:2] == [{505, 510}, {400, 490, 510}]
+    assert events[:2] == [{505, 510}, {400, 490, 495, 510}]
     a, b = targets
     edits = list(proposals(frames, a, b, events, SEARCH))
     assert all(((a, v),) in edits for v in (504.001, 505.001, 506.001))

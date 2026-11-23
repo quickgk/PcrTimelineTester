@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+import json
+from types import SimpleNamespace
 
 import pytest
+from openpyxl import load_workbook
 
 from PcrTimelineTester.roster import (
     lineup_combo,
@@ -116,6 +119,21 @@ def test_iter_teams_without_groups_is_plain_combinations():
     assert teams == [tuple(sorted(team)) for team in itertools.combinations(sorted(settings.pool), 5)]
 
 
+def test_current_team_mode_keeps_candidate_pool_and_groups_but_tests_one_team():
+    current = (1001, 1003, 1005, 1007, 1009)
+    groups = (GroupSpec("保留分组", (1010, 1011), 2),)
+    configured_pool = (1012,)
+    settings = _settings(pool=configured_pool, groups=groups,
+                         test_current_team=True, current_team=current)
+
+    assert settings.pool == configured_pool
+    assert settings.groups == groups
+    assert settings.candidate_pool == current
+    assert team_count(settings) == 1
+    assert list(iter_teams(settings)) == [current]
+    assert RosterSettings.from_dict(settings.to_dict()) == settings
+
+
 def test_ungrouped_group_is_merged_into_the_pool():
     # minimum = 0 的分组等于没分组
     settings = _settings(groups=(GroupSpec("A", (1001, 1002), 0),))
@@ -174,13 +192,338 @@ def test_evaluator_tries_every_combo_and_keeps_the_best(tmp_path):
 
 def test_real_evaluator_builds_set_toggles(tmp_path):
     save = _save(tmp_path)
+    save.group["usePlayerSettingHP"] = True
+    save.group["playerSetingHP"] = 111_111_111
     evaluator = TeamEvaluator(save, _settings(every_combo=True))
     body = evaluator.request_for([1001, 1002, 1003, 1004, 1005], toggles=(True, False, True, False, True))
     evaluator.close()
     assert body["SetToggles"] == [True, False, True, False, True]
     # 有 AUTO（X）的槽位靠 IsAutoMode 出手，SET（O）的槽位靠 SetToggles
     assert body["IsSetMode"] is False and body["IsAutoMode"] is True
+    assert body["UsePlayerSettingHP"] is True
+    assert body["PlayerSetingHP"] == 111_111_111
     assert [player["unitId"] for player in body["PlayerList"]] == [1001, 1002, 1003, 1004, 1005]
+
+
+def test_boss_hp_request_requires_and_reads_matching_hp_snapshot(tmp_path):
+    from PcrTimelineTester.roster import TuneError
+
+    save = _save(tmp_path)
+    save.enemy_ids = [770534101]
+    settings = _settings(pool=tuple(range(1001, 1006)))
+    with TeamEvaluator(save, settings) as evaluator:
+        evaluator._explicit_players = False
+        body = evaluator.request_for(save.unit_ids, boss_current_hp=111_111_111)
+        assert body["BossCurrentHp"] == 111_111_111
+        response = {
+            "Success": True,
+            "CurrentSeed": 666,
+            "Result": 2,
+            "BattleFrames": 5400,
+            "Stats": {"TotalDamage": 100},
+            "OnceResult": {"exceptDamage": 105},
+            "Validation": {
+                "Checked": True,
+                "SupportsSimpleGuildHpCheck": True,
+                "MainEnemyId": 770534101,
+                "MainInitialCurrentHp": 111_111_111,
+                "MainInitialMaxHp": 1_600_000_000,
+                "MainFinalHp": 11,
+                "EnemyHpSnapshots": [{
+                    "EnemyId": 770534101,
+                    "UnitId": 252600,
+                    "InitialCurrentHp": 111_111_111,
+                    "InitialMaxHp": 1_600_000_000,
+                    "FinalHp": 11,
+                    "IsDead": False,
+                }],
+            },
+        }
+        assert evaluator._item(response, body, 0)["final_hp_by_enemy"] == {770534101: 11}
+        del response["Validation"]
+        with pytest.raises(TuneError, match="更新 PCRCalculator"):
+            evaluator._item(response, body, 0)
+
+
+def test_first_chain_team_uses_timeline_enemy_hp_without_an_override(tmp_path, monkeypatch):
+    save = _save(tmp_path)
+    save.enemy_ids = [770534101]
+    settings = _settings(pool=tuple(range(1001, 1006)))
+    response = {
+        "Success": True,
+        "CurrentSeed": 666,
+        "Result": 2,
+        "BattleFrames": 5400,
+        "Stats": {"TotalDamage": 120},
+        "OnceResult": {"exceptDamage": 125},
+        "Validation": {
+            "Checked": True,
+            "SupportsSimpleGuildHpCheck": True,
+            "MainEnemyId": 770534101,
+            "EnemyHpSnapshots": [{
+                "EnemyId": 770534101,
+                "UnitId": 252600,
+                "InitialCurrentHp": 108_000_000,
+                "InitialMaxHp": 108_000_000,
+                "FinalHp": 107_999_880,
+            }],
+        },
+    }
+    with TeamEvaluator(save, settings) as evaluator:
+        evaluator._explicit_players = False
+        requests = []
+
+        def fetch(chunk):
+            requests.extend(chunk)
+            return [response]
+
+        monkeypatch.setattr(evaluator, "_fetch", fetch)
+        scores = evaluator.evaluate_from_hp([save.unit_ids], [None])
+
+    assert "BossHpByEnemyId" not in requests[0]
+    assert "BossCurrentHp" not in requests[0]
+    assert scores[0].initial_hp_by_seed == ({770534101: 108_000_000},)
+    assert scores[0].final_hp_by_seed == ({770534101: 107_999_880},)
+
+
+class FakeChainEvaluator(FakeEvaluator):
+    def warm_pool(self, _cancelled):
+        return len(self.settings.pool)
+
+    def evaluate_from_hp(self, teams, starting_hps):
+        scores = []
+        self.battles += len(teams)
+        for team in teams:
+            next_hps = []
+            initial_samples = []
+            for hp_map in starting_hps:
+                if hp_map is None:
+                    hp_map = {770534101: 100}
+                hp = sum(hp_map.values())
+                if 1001 in team:
+                    dealt = 80 if hp == 100 else 10
+                else:
+                    dealt = 30 if hp == 100 else 50
+                initial_samples.append(dict(hp_map))
+                next_hps.append({enemy_id: max(0, value - dealt)
+                                 for enemy_id, value in hp_map.items()})
+            damage = sum(sum(hp_map.values()) - sum(left.values())
+                         for hp_map, left in zip(initial_samples, next_hps)) // len(next_hps)
+            scores.append(TeamScore(
+                damage=damage, frames=100, result=0, toggles=(False,) * 5,
+                final_hp_by_seed=tuple(next_hps),
+                initial_hp_by_seed=tuple(initial_samples),
+            ))
+        return scores
+
+
+def test_chain_search_carries_hp_and_accounts_for_team_order(tmp_path):
+    save = _save(tmp_path)
+    save.enemy_ids = [770534101]
+    save.group["labyrinthBossType"] = 3
+    settings = _settings(
+        pool=tuple(range(1001, 1011)), chain_teams=2,
+        beam_width=8, every_combo=False,
+    )
+    evaluator = FakeChainEvaluator(save, settings)
+    job = RosterJob(save, settings, log=lambda _line: None, evaluator=evaluator)
+
+    summary = job._run_chain(0.0)
+
+    assert summary["final"] == 100
+    assert summary["best_chain"][0]["team"] == [1001, 1002, 1003, 1004, 1005]
+    assert summary["best_chain"][1]["team"] == [1006, 1007, 1008, 1009, 1010]
+    assert summary["best_chain"][1]["initial_hp_by_seed"] == [{770534101: 20}]
+    assert summary["best_chain"][1]["final_hp_by_seed"] == [{770534101: 0}]
+    assert summary["best_chain"][0]["damage"] == 80
+    assert summary["best_chain"][1]["damage"] == 20
+
+
+def test_chain_ranks_first_batch_and_resumes_inside_first_branch(tmp_path, monkeypatch):
+    save = _save(tmp_path)
+    save.enemy_ids = [770534101]
+    save.group["labyrinthBossType"] = 3
+    settings = _settings(pool=tuple(range(1001, 1011)), chain_teams=2, beam_width=2, batch_size=1)
+    evaluator = FakeChainEvaluator(save, settings)
+    logs = []
+    job = RosterJob(save, settings, log=logs.append, evaluator=evaluator)
+    evaluate = evaluator.evaluate_from_hp
+    first_batch = []
+
+    def stop_after_first_batch(teams, hps):
+        first_batch.extend(teams)
+        scores = evaluate(teams, hps)
+        job.cancel_run()
+        return scores
+
+    monkeypatch.setattr(evaluator, "evaluate_from_hp", stop_after_first_batch)
+    partial = job._run_chain(0.0)
+    first_total = team_count(settings)
+    assert partial["cancelled"]
+    assert partial["teams_done"] == len(first_batch) == job._chunk_size()
+    assert partial["teams_done"] < partial["teams_total"] == first_total
+    assert partial["best_chain"][0]["team"] == list(first_batch[0])
+    assert any(f"已评 {len(first_batch)}/{first_total} 支" in line for line in logs)
+    assert len(job.state_dict()["chain_checkpoint"]["expanded"]) == settings.beam_width
+
+    resumed_evaluator = FakeChainEvaluator(save, settings)
+    resumed = RosterJob(save, settings, log=lambda _line: None, evaluator=resumed_evaluator)
+    resumed.apply_state(json.loads(json.dumps(job.state_dict())))
+    evaluate_resumed = resumed_evaluator.evaluate_from_hp
+
+    def check_first_teams(teams, hps):
+        if hps == (None,):
+            assert set(teams).isdisjoint(first_batch)
+        return evaluate_resumed(teams, hps)
+
+    monkeypatch.setattr(resumed_evaluator, "evaluate_from_hp", check_first_teams)
+    result = resumed._run_chain(0.0)
+    uninterrupted = RosterJob(
+        save, settings.with_changes(batch_size=128), log=lambda _line: None,
+        evaluator=FakeChainEvaluator(save, settings),
+    )._run_chain(0.0)
+    for key in ("final", "teams_done", "teams_total", "battles", "best_chain", "teams"):
+        assert json.loads(json.dumps(result[key])) == json.loads(json.dumps(uninterrupted[key]))
+
+
+def test_chain_shortlist_limits_full_evaluations_and_preserves_groups(tmp_path):
+    save = _save(tmp_path)
+    save.enemy_ids = [770534101]
+    save.group["labyrinthBossType"] = 3
+    group = GroupSpec("前排", (1001, 1002, 1003), 1)
+    settings = _settings(
+        pool=tuple(range(1001, 1011)), groups=(group,), chain_teams=2,
+        beam_width=2, chain_shortlist=20, chain_samples_per_unit=1, chain_measured_pct=50, batch_size=4,
+    )
+
+    class Evaluator(FakeChainEvaluator):
+        def evaluate_from_hp(self, teams, starting_hps, *, screen=False):
+            self.calls.extend((team, starting_hps, screen) for team in teams)
+            return super().evaluate_from_hp(teams, starting_hps)
+
+    evaluator = Evaluator(save, settings)
+    logs = []
+    summary = RosterJob(save, settings, log=logs.append, evaluator=evaluator)._run_chain(0.0)
+    first = [(team, screen) for team, hps, screen in evaluator.calls if hps == (None,)]
+    assert team_count(settings) > 40
+    assert sum(screen for _, screen in first) == 10
+    assert sum(not screen for _, screen in first) == 20
+    assert any("实测直通 10 支" in line for line in logs)
+    assert sorted(team for team, screen in first if screen) == [team for team, screen in first if not screen][:10]
+    assert len({team for team, screen in first if not screen}) == 20
+    assert all(set(team).intersection(group.members) for team, _, _ in evaluator.calls)
+    assert summary["final"] == 100
+    assert summary["battles"] == len(evaluator.calls)
+    assert RosterSettings.from_dict(settings.to_dict()) == settings
+
+
+def test_three_team_chain_shares_second_layer_budget_and_resumes(tmp_path):
+    save = _save(tmp_path)
+    enemy = 770534101
+    save.enemy_ids = [enemy]
+    save.group["labyrinthBossType"] = 3
+    settings = _settings(
+        pool=tuple(range(1001, 1017)), chain_teams=3, beam_width=4,
+        chain_shortlist=20, chain_samples_per_unit=1, batch_size=1,
+    )
+
+    class Evaluator(FakeChainEvaluator):
+        def evaluate_from_hp(self, teams, starting_hps, *, screen=False):
+            hps = ({enemy: 300},) if starting_hps == (None,) else starting_hps
+            hp = next(iter(hps[0].values()))
+            self.calls.extend((hp, screen, team) for team in teams)
+            return super().evaluate_from_hp(teams, hps)
+
+    evaluator = Evaluator(save, settings)
+    interrupted = RosterJob(save, settings, evaluator=evaluator)
+
+    def stop_after_first_second_layer_batch(message):
+        if message.startswith("连战第 2 队：分支 1/4，已评 4/5 支"):
+            interrupted.cancel_run()
+
+    interrupted.log = stop_after_first_second_layer_batch
+    assert interrupted._run_chain(0.0)["cancelled"]
+    state = json.loads(json.dumps(interrupted.state_dict()))
+    assert state["chain_checkpoint"]["team_cursor"] == 4
+
+    resumed_evaluator = Evaluator(save, settings)
+    resumed = RosterJob(save, settings, log=lambda _line: None, evaluator=resumed_evaluator)
+    resumed.apply_state(state)
+    result = resumed._run_chain(0.0)
+    calls = evaluator.calls + resumed_evaluator.calls
+    assert sum(hp == 300 and not screen for hp, screen, _ in calls) == 20
+    assert sum(hp == 250 and screen for hp, screen, _ in calls) == 4 * 11
+    assert sum(hp == 250 and not screen for hp, screen, _ in calls) == 20
+    assert any(hp == 200 and not screen for hp, screen, _ in calls)
+    assert len(result["best_chain"]) == 3
+    assert result["final"] == 150
+    assert result["battles"] == len(calls)
+
+
+def test_chain_workbooks_import_with_each_teams_boss_hp(tmp_path):
+    from PcrTimelineTester.savefile import read_save
+    from PcrTimelineTester.session import RosterSession
+
+    save = _save(tmp_path)
+    mobs = [770534202, 770534203, 770534204, 770534205]
+    boss = 770534201
+    save.enemy_ids = [*mobs, boss]
+    save.group["labyrinthQuestId"] = boss
+    save.group["labyrinthWaveGroupId"] = boss
+    save.group["usePlayerSettingHP"] = False
+    save.group["playerSetingHP"] = 111111111
+    settings = _settings(pool=tuple(range(1001, 1016)), chain_teams=3)
+    session = object.__new__(RosterSession)
+    session.save = save
+    session.settings = settings
+    session.run_dir = tmp_path / "chain-results"
+    session.names = {}
+    session.log = lambda _line: None
+    session.job = SimpleNamespace(
+        evaluator=SimpleNamespace(
+            result_save=lambda *_args, **_kwargs: dataclasses.replace(
+                save, raw=json.loads(json.dumps(save.raw)),
+            ),
+        )
+    )
+    chain = []
+    mob_hps = dict(zip(mobs, (0, 0, 24_246_765, 25_668_103), strict=True))
+    for index, hp in enumerate((1_000_000, 650_000, 180_000), start=1):
+        chain.append({
+            "team": list(range(1000 + index * 5 + 1, 1000 + index * 5 + 6)),
+            "toggles": [True] * 5,
+            "accessories": ["攻击"] * 5,
+            "damage": 100_000,
+            "initial_hp_by_seed": [{**mob_hps, boss: hp}],
+            "final_hp_by_seed": [{**{enemy: 0 for enemy in mobs}, boss: hp - 100_000}],
+        })
+
+    session._write_chain_workbooks(
+        {"teams_total": 3, "teams_done": 3, "chain_teams": 3, "beam_width": 16}, chain, stopped=False,
+    )
+
+    for index, hp in enumerate((1_000_000, 650_000, 180_000), start=1):
+        path = session.run_dir / (
+            "阵容结果.xlsx" if index == 1 else f"阵容结果-第{index}队.xlsx"
+        )
+        imported = read_save(path)
+        assert imported.group.get("usePlayerSettingHP") is False
+        assert imported.group["playerSetingHP"] == 111111111
+        context = imported.request_context(battle_time=90, battle_seed=666)
+        if index == 1:
+            assert "BossHpByEnemyId" not in context
+        else:
+            expected = {**mob_hps, boss: hp}
+            assert imported.group["bossHpByEnemyId"] == {str(enemy): value for enemy, value in expected.items()}
+            assert context["BossHpByEnemyId"] == expected
+        workbook = load_workbook(path, read_only=True, data_only=True)
+        try:
+            rows = list(workbook.worksheets[0].values)
+        finally:
+            workbook.close()
+        enemy_row = next(row for row in rows if row[0] == "各敌人 HP（ID：起始 → 剩余）")
+        assert f"{boss}：{hp:,} → {hp - 100_000:,}" in enemy_row[1]
+        assert "770534202：0 → 0" in enemy_row[1]
 
 
 def test_combo_and_toggle_text():
@@ -494,7 +837,8 @@ def test_nonclan_gear_cross_product_scored_per_choice_and_seed(tmp_path):
     save.enemy_ids = [410000001]  # 特殊 Boss
     team = tuple(reversed(save.unit_ids))
     settings = _settings(pool=team, every_combo=True, samples=2, batch_size=8,
-                         accessories=("攻击", "防御"), accessory_locks={team[0]: "TP", team[1]: "防御"})
+                         accessories=("攻击", "防御"), accessory_locks={team[0]: "TP", team[1]: "防御"},
+                         clan_ex_locks={team[0]: (-1, -1, -1)})
     assert not save.is_clan_battle
     class GearEvaluator(TeamEvaluator):
         def _post(self, requests):
@@ -528,3 +872,47 @@ def test_accessory_defaults_and_clan_detection(tmp_path):
     for boss, clan in [(401911401, True), (410000001, False), (770423002, False), (501000001, False)]:
         save.enemy_ids = [boss]
         assert save.is_clan_battle is clan
+
+
+def test_clan_star_lock_applies_to_screening_detail_and_export(tmp_path):
+    save = _save(tmp_path)
+    team = tuple(reversed(save.unit_ids))
+    locked = team[2]
+    slots = [4101301, 4201301, 4301301]
+    for full in (False, True):
+        settings = _settings(pool=team, to_max_attr=full, every_combo=False,
+                             accessories=("攻击", "TP"), accessory_locks={locked: "TP"},
+                             clan_ex_locks={locked: (-1, 0, 5)})
+        assert RosterSettings.from_dict(settings.to_dict()) == settings
+        with TeamEvaluator(save, settings) as ev:
+            ev._max_players.update({u: dict(unitId=u, level=412, exEquip=slots,
+                                              exEquipLevel=[5, 5, 5]) for u in team})
+            calls = []
+            def fetch(requests):
+                for body in requests:
+                    assert not body["ToMaxUnitAttr"]
+                    by_id = {p["unitId"]: p for p in body["PlayerList"]}
+                    assert by_id[locked]["exEquip"] == [0, slots[1], slots[2]]
+                    assert by_id[locked]["exEquipLevel"] == [0, 0, 5]
+                    assert by_id[team[0]]["exEquip"] == slots
+                    assert by_id[locked]["level"] == (412 if full else 250)
+                    calls.append(tuple(body["SetToggles"]))
+                return [dict(Success=True, CurrentSeed=body["Settings"]["RandomSeed"],
+                             Stats=dict(TotalDamage=777, UBTime=[[100]] * 5)) for body in requests]
+            ev._fetch = fetch
+            ev.evaluate([team])
+            assert calls == [(True,) * 5]
+            calls.clear()
+            ev.evaluate_all(team)
+            assert len(calls) == len(set(calls)) == 32
+            result = ev.result_save(team, [True] * 5)
+            player = next(p for p in result.players if p["unitId"] == locked)
+            assert player["exEquip"] == [0, slots[1], slots[2]]
+            assert player["exEquipLevel"] == [0, 0, 5]
+            assert ev._max_players[locked]["exEquip"] == slots
+
+
+def test_clan_star_lock_validates_all_three_slots():
+    for stars in ((-2, 0, 5), (0, 0, 6), (1, 2), (1, True, 3)):
+        with pytest.raises(ValueError):
+            _settings(clan_ex_locks={1001: stars})

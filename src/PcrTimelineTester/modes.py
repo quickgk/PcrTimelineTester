@@ -1,8 +1,7 @@
 """优化模式的接口层：每个模式都是一个可注册的模式。
 
-本工具现在有两种模式（``frame`` 逐帧搜索、``ga`` 语义 UB 遗传算法），前端
-（命令行 / 窗口）都只认这里的 :class:`ModeSpec`，不硬编码模式分支。要接第三种
-优化方式，只需要在 :data:`_REGISTRY` 里登记一个新的 :class:`ModeSpec`：
+前端（命令行 / 窗口）都只认这里的 :class:`ModeSpec`，不硬编码模式分支。
+要接入优化方式，只需要在 :data:`_REGISTRY` 里登记一个新的 :class:`ModeSpec`：
 
 * ``params`` 声明它有哪些可调参数（名字、中文标签、悬浮说明、范围/选项），
   命令行 ``--set 名字=值`` 和窗口里的通用参数区都是照着它生成的；
@@ -23,6 +22,7 @@ from .client import DEFAULT_CALC_STATS
 from .ga.semantics import SemanSequenceType, SemanSkillType, SemanUBType
 from .ga.settings import GaSettings
 from .job import JobSettings
+from .roster import DEFAULT_CHAIN_MEASURED_PCT, DEFAULT_CHAIN_SAMPLES_PER_UNIT, MAX_CHAIN_SHORTLIST
 from .savefile import SaveFile, read_save
 from .search import SearchSettings, ThresholdMode
 from .session import GaSession, TuneSession
@@ -67,6 +67,17 @@ class Param:
             if isinstance(value, str):
                 return tuple(part.split("=") for part in value.split(",") if part)
             return tuple(dict(value).items())
+        if self.kind == "clan_ex_locks":
+            if not isinstance(value, str):
+                return tuple(dict(value).items())
+            locks = {}
+            try:
+                for entry in filter(None, value.split(",")):
+                    unit, levels = entry.split("=")
+                    locks[int(unit)] = tuple(int(s) for s in levels.split("/"))
+            except ValueError:
+                raise ValueError("会战 EX 星级写法为 角色ID=武器/防具/首饰，多人用逗号分隔") from None
+            return tuple(locks.items())
         if self.kind == "groups":
             from .roster import GroupSpec
 
@@ -134,6 +145,8 @@ class Param:
             return ",".join(value)
         if self.kind == "accessory_locks":
             return ",".join(f"{unit}={kind}" for unit, kind in dict(value).items())
+        if self.kind == "clan_ex_locks":
+            return ",".join(f"{unit}={'/'.join(map(str, stars))}" for unit, stars in dict(value).items())
         if self.kind == "groups":
             parts = []
             for group in value or ():
@@ -175,7 +188,7 @@ class ModeSpec:
 
     # ---- 便捷方法（前端只调这些）
     def read_save(self, path: Path, *, log: Callable[[str], None] | None = None) -> SaveFile:
-        return read_save(path, require_frames=self.needs_frames, allow_empty=self.key in (CYCLE, ROSTER), log=log)
+        return read_save(path, require_frames=self.needs_frames, allow_empty=self.key in (CYCLE, ROSTER, ZERO), log=log)
 
     def defaults(self) -> dict[str, Any]:
         return {param.name: param.default for param in self.params}
@@ -271,7 +284,7 @@ FRAME_PARAMS: tuple[Param, ...] = (
     Param("threshold_value", "阈值", "允许伤害下降多少还算可接受（口径由 threshold_mode 决定）。",
           "float", 500_000.0, 0, 10 ** 9),
     Param("peak_tolerance", "峰值容差", "差值小于它就当同一档伤害，取更早的帧。", "float", 0.5, 0, 10 ** 6),
-    Param("chunk", "每批帧数", "一次请求里预取多少帧（只影响速度）。", "int", 8, 1, 64),
+    Param("chunk", "每批帧数", "连续逐帧扫描时每批请求的帧数；增大可减少请求往返。", "int", 16, 1, 64),
 )
 
 _UB_CHOICES = tuple((value.value, f"{value.name}") for value in SemanUBType)
@@ -302,7 +315,7 @@ GA_PARAMS: tuple[Param, ...] = (
     Param("fingerprint_distance", "指纹容差", "小于它就算行为重复，直接复用结果；0 = 不判重。",
           "float", 1.0, 0, 10 ** 6),
     Param("ga_seed", "GA 种子", "遗传算法自己的随机种子。", "int", 42, 0, 2 ** 31 - 1),
-    Param("delay", "退避帧数", "基因池额外加入 1..N 帧的候选值。", "int", 3, 1, 600),
+    Param("delay", "UB 延迟候选帧数", "基因池额外加入 1..N 帧的延迟值；0 关闭这组候选。", "int", 3, 0, 600),
     Param("ub_type", "UB 类型", "语义 UB 的分段方式。", "choice", SemanUBType.SERIES_1.value,
           None, None, _UB_CHOICES),
     Param("skill_type", "技能类型", "语义技能族，决定基因池里放哪些技能段。", "choice",
@@ -310,6 +323,8 @@ GA_PARAMS: tuple[Param, ...] = (
     Param("sequence_type", "序列类型", "只调五条 UB 序列，还是一起调角色序列。", "choice",
           SemanSequenceType.LANES.value, None, None, _SEQUENCE_CHOICES),
     Param("legacy_ub", "旧版 UB 候选", "基因池里加入旧版 UB 的编码。", "bool", False),
+    Param("consider_set", "SET UB 候选", "加入其他角色 SET 触发的 UB 候选。", "bool", False),
+    Param("consider_auto", "AUTO UB 候选", "加入本角色 AUTO 触发的 UB 候选。", "bool", False),
     Param("own_skill", "本角色技能", "基因池包含本角色自己的技能段。", "bool", True),
     Param("other_skill", "其他角色技能", "基因池也放其他角色的技能段。", "bool", False),
     Param("verify", "跑完复核", "导出前用最优序列再打一场确认伤害。", "bool", True),
@@ -344,6 +359,8 @@ def _ga_build(values: dict[str, Any], save: SaveFile) -> GaSettings:
         skill_type=SemanSkillType(values["skill_type"]),
         sequence_type=SemanSequenceType(values["sequence_type"]),
         legacy_ub=bool(values["legacy_ub"]),
+        consider_set=bool(values["consider_set"]),
+        consider_auto=bool(values["consider_auto"]),
         own_skill=bool(values["own_skill"]),
         other_skill=bool(values["other_skill"]),
         verify=bool(values["verify"]),
@@ -401,7 +418,7 @@ ANNEAL_PARAMS: tuple[Param, ...] = (
     ),
     Param("report_every", "日志间隔", "每多少次迭代打一行进度。", "int", 25, 1, 10000),
     Param("fingerprint_distance", "指纹容差", "小于它就算行为重复（0 = 不判重）。", "float", 1.0, 0, 10 ** 6),
-    Param("delay", "退避帧数", "基因池额外加入 1..N 帧的候选值。", "int", 3, 1, 600),
+    Param("delay", "UB 延迟候选帧数", "基因池额外加入 1..N 帧的延迟值；0 关闭这组候选。", "int", 3, 0, 600),
     Param("ub_type", "UB 类型", "语义 UB 的分段方式。", "choice", SemanUBType.SERIES_1.value,
           None, None, _UB_CHOICES),
     Param("skill_type", "技能类型", "语义技能族，决定基因池里放哪些技能段。", "choice",
@@ -545,6 +562,18 @@ register(ModeSpec(
 # --------------------------------------------------------------------------- 阵容搜索
 ROSTER = "roster"
 
+CHAIN_SCREEN_PARAMS = (
+    Param("chain_shortlist", "精测上限", "0 为穷举。三队连战的第二层由所有分支共享；其他层按分支计算。"
+          "为保留晋级或结果名额，实际精测上限可能上调。", "int",
+          0, 0, MAX_CHAIN_SHORTLIST),
+    Param("chain_samples_per_unit", "平均每名候选抽样队数",
+          "乘以剩余候选角色数得到抽样目标，最多抽到精测上限。全 SET 单种子试算。", "int",
+          DEFAULT_CHAIN_SAMPLES_PER_UNIT, 1, 100),
+    Param("chain_measured_pct", "实测直通比例 (%)",
+          "为抽样得分最高的队伍预留精测名额。剩余名额按预测分数选择。", "int",
+          DEFAULT_CHAIN_MEASURED_PCT, 0, 100),
+)
+
 ROSTER_PARAMS: tuple[Param, ...] = (
     Param("battle_time", "战斗秒数", "模拟战斗时长（1~90 秒）。", "int", 90, 1, 90),
     Param("seed", "战斗种子", "固定随机种子。", "int", 666, -(2 ** 31), 2 ** 31 - 1),
@@ -552,6 +581,7 @@ ROSTER_PARAMS: tuple[Param, ...] = (
     Param("batch_size", "单次场次", "一次接口请求里塞几场战斗（默认 32 = 一支队伍的 32 种组合一把发完）。", "int", 32, 1, 512),
     Param("timeout", "超时秒", "单次接口请求的超时时间。", "float", 180.0, 1, 3600),
     Param("pool", "候选角色", "逗号分隔的 unitId；界面里点角色勾选就是这一项。", "ids", ()),
+    Param("test_current_team", "测试当前阵容", "只评估导入表格中的五名角色；候选池和分组设置保留。", "bool", False),
     Param(
         "groups",
         "角色分组",
@@ -563,7 +593,11 @@ ROSTER_PARAMS: tuple[Param, ...] = (
     Param("to_max_attr", "按满属性", "把这几个角色按满级满 Rank 算，否则沿用轴里的练度。", "bool", True),
     Param("accessories", "非会战 EX 饰品", "用逗号分隔攻击、防御、TP。留空使用攻击。", "accessories", ()),
     Param("accessory_locks", "角色饰品锁定", "角色ID=种类，多人用逗号分隔。", "accessory_locks", ()),
+    Param("clan_ex_locks", "会战 EX 星级", "角色ID=武器/防具/首饰，多人用逗号分隔。每项 -1 至 5，-1 表示不穿。", "clan_ex_locks", ()),
     Param("every_combo", "每队试 32 种 AUTO/SET", "关掉只打全 SET 一种。", "bool", True),
+    Param("chain_teams", "黎明界连战队数", "1 为单队，2 或 3 仅用于黎明界连战轴。", "int", 1, 1, 3),
+    Param("beam_width", "保留分支", "每层保留的连战分支数。", "int", 16, 1, 256),
+    *CHAIN_SCREEN_PARAMS,
     Param("verify", "跑完复核", "导出前用最优阵容再打一场确认伤害。", "bool", True),
 )
 
@@ -589,8 +623,15 @@ def _roster_build(values: dict[str, Any], save: SaveFile):
         groups=groups,
         to_max_attr=bool(values["to_max_attr"]),
         every_combo=bool(values["every_combo"]),
-        accessories=values["accessories"], accessory_locks=values["accessory_locks"],
+        accessories=() if save.is_clan_battle else values["accessories"],
+        accessory_locks=() if save.is_clan_battle else values["accessory_locks"],
+        clan_ex_locks=values["clan_ex_locks"] if save.is_clan_battle else (),
         verify=bool(values["verify"]),
+        test_current_team=bool(values["test_current_team"]),
+        current_team=tuple(int(unit) for unit in save.unit_ids),
+        chain_teams=values["chain_teams"],
+        beam_width=values["beam_width"],
+        **{param.name: values[param.name] for param in CHAIN_SCREEN_PARAMS},
     )
 
 
@@ -606,8 +647,15 @@ def _roster_plan(save: SaveFile, settings) -> list[str]:
     combos = 32 if settings.every_combo else 1
     combo_text = "32 种 AUTO/SET" if combos == 32 else "全 SET"
     total = team_count(settings)
+    if settings.test_current_team:
+        return [
+            f"固定测试导入阵容：{'、'.join(str(unit) for unit in settings.current_team)}",
+            f"候选池与 {len(settings.groups)} 个分组配置保留，当前运行只使用这五名角色",
+            f"共 1 支队伍 × {combo_text} × {max(1, int(settings.samples))} 个种子",
+            f"属性 {'满级满 Rank' if settings.to_max_attr else '沿用轴里的练度'}",
+        ]
     lines = [
-        f"候选 {len(settings.pool)} 个角色，队伍固定 {TEAM_SIZE} 人",
+        f"候选 {len(settings.candidate_pool)} 个角色，队伍固定 {TEAM_SIZE} 人",
         f"分组配额 {team_quota(settings)} 人，未分组 {len(ungrouped(settings))} 人"
         "（分组只看候选池里的成员，允许两个分组含同一个角色）",
         f"共 {total} 支队伍 × {combo_text} × {max(1, int(settings.samples))} 个种子 = {total * combos * max(1, int(settings.samples))} 场",
@@ -616,6 +664,14 @@ def _roster_plan(save: SaveFile, settings) -> list[str]:
     if save and not save.is_clan_battle:
         lines[2] = f"共 {total} 支队伍，每套饰品 × {combo_text} × {settings.samples} 个种子"
         lines.append("非会战饰品：" + "、".join(settings.accessories or ("攻击",)))
+    elif settings.clan_ex_locks:
+        lines.append(f"已为 {len(settings.clan_ex_locks)} 名角色锁定会战 EX 星级")
+    if settings.chain_teams > 1:
+        policy = f"每分支快筛至 {settings.chain_shortlist} 支后精测" if settings.chain_shortlist else "每分支穷举"
+        lines[2] = (f"连战 {settings.chain_teams} 队，首队有 {total:,} 支合法队伍，"
+                    f"{policy}，精测使用 {combo_text} × {settings.samples} 个种子")
+        if settings.chain_teams == 3 and settings.chain_shortlist:
+            lines.append("第二队的所有分支共用精测预算，按各分支的剩余 HP 分别抽样。")
     for group in settings.groups:
         if group.members:
             lines.append(f"分组 {group.label}")
@@ -635,40 +691,39 @@ register(ModeSpec(
 ))
 
 
-# --------------------------------------------------------------------------- 0 押轴
+# --------------------------------------------------------------------------- 低押
 ZERO = "zero"
 
 ZERO_PARAMS: tuple[Param, ...] = (
+    Param("algorithm", "搜索算法", "选择退火、遗传算法或分层锚点搜索。", "choice", "anneal",
+          choices=(("anneal", "退火"), ("ga", "遗传算法 GA"),
+                   ("anchor_beam", "分层锚点搜索"))),
     Param("battle_time", "战斗秒数", "模拟战斗时长（1~90 秒）。", "int", 90, 1, 90),
-    Param("seed", "战斗种子", "固定随机种子（也决定退火怎么走）。", "int", 666, -(2 ** 31), 2 ** 31 - 1),
+    Param("seed", "战斗种子", "模拟及搜索使用的固定种子。", "int", 666, 1, 2 ** 31 - 1),
     Param("samples", "采样种子数", "同一个方案评估几个种子取平均。", "int", 1, 1, 100),
-    Param("iterations", "退火轮数", "每轮并行提几个新方案、挑能接受的那个；1200 轮大约一两分钟。", "int", 1200, 1, 200000),
-    Param("batch", "每轮候选", "一轮里同时试几个方案（并发发请求，4 已经能喂满摸轴器）。", "int", 4, 1, 32),
-    Param("initial_temperature", "起始温度", "相对「单步伤害差」的比例，0.5 表示允许迈到差 50% 的一步。", "float", 0.5, 0, 100),
-    Param("final_temperature", "结束温度", "最后收尾时的比例，越小越只接受变好的方案。", "float", 0.01, 0, 100),
-    Param("ub_limit", "最多几刀", "每个角色最多排到第几刀（超出的刀沿用最后一刀的设定）。", "int", 12, 1, 24),
+    Param("iterations", "搜索轮数或代数", "设为 0 时只评估起点及参照路线。", "int", 1200, 0, 200000),
+    Param("batch", "每轮候选", "退火或分层锚点搜索每轮最多尝试的候选数。", "int", 4, 1, 32),
+    Param("population", "GA 种群", "遗传算法每代保留的候选数量。", "int", 36, 2, 500),
+    Param("beam_width", "每押数层保留", "分层锚点搜索在每个已找到的押数层保留的高伤路线数。", "int", 4, 1, 256),
+    Param("islands", "GA 岛屿", "并行演化的子群数量，不能超过种群规模。", "int", 3, 1, 20),
+    Param("crossover", "GA 交叉率", "遗传算法组合两个候选的概率。", "float", 0.75, 0, 1),
+    Param("mutation", "GA 变异率", "遗传算法改变 O/X 刀序的概率。", "float", 0.22, 0, 1),
+    Param("initial_temperature", "起始温度", "退火开始时接受掉伤方案的温度。", "float", 0.5, 0, 100),
+    Param("final_temperature", "结束温度", "退火结束时接受掉伤方案的温度。", "float", 0.01, 0, 100),
+    Param("ub_limit", "最多几刀", "每个角色超过此刀数的操作沿用最后一刀的设定。", "int", 12, 1, 24),
+    Param("max_presses", "最高押数", "最多允许需要手动卡帧的 UB 数量；0 表示结果不含手动押轴。", "int", 0, 0, 160),
+    Param("anchor_window", "借轴窗口（帧）", "在原轴目标帧前后找可操作的时机。0 关闭参照减押。", "int", 90, 0, 5400),
+    Param("damage_drop_pct", "允许掉伤（%）", "参照减押路线相对输入轴允许的最大期望伤害降幅。", "float", 1.0, 0, 100),
+    Param("min_ub_ratio_pct", "保留 UB（%）", "参照减押路线至少保留的全队实放 UB 比例，向上取整。", "float", 100.0, 0, 100),
     Param("timeout", "超时秒", "单次接口请求的超时时间。", "float", 180.0, 1, 3600),
-    Param("to_max_attr", "按满属性", "把这几个角色按满级满 Rank 算，否则沿用轴里的练度。", "bool", False),
-    Param("verify", "跑完复核", "导出前把最优方案再打一场确认伤害。", "bool", True),
+    Param("verify", "跑完复核", "用全部采样种子复核最优方案；导出时始终回放首个种子。", "bool", True),
 )
 
 
 def _zero_build(values: dict[str, Any], save: SaveFile):
     from .zero import ZeroSettings
 
-    return ZeroSettings(
-        battle_time=int(values["battle_time"]),
-        seed=int(values["seed"]),
-        samples=int(values["samples"]),
-        iterations=int(values["iterations"]),
-        batch=int(values["batch"]),
-        initial_temperature=float(values["initial_temperature"]),
-        final_temperature=float(values["final_temperature"]),
-        ub_limit=int(values["ub_limit"]),
-        timeout=float(values["timeout"]),
-        to_max_attr=bool(values["to_max_attr"]),
-        verify=bool(values["verify"]),
-    )
+    return ZeroSettings(**values)
 
 
 def _zero_session(save: SaveFile, settings, run_dir: Path, **kwargs: Any):
@@ -678,32 +733,30 @@ def _zero_session(save: SaveFile, settings, run_dir: Path, **kwargs: Any):
 
 
 def _zero_plan(save: SaveFile, settings) -> list[str]:
-    seeds = max(1, int(settings.samples))
-    units = tuple(int(unit) for unit in (getattr(save, "unit_ids", ()) or ()))
-    lines = []
-    if units:
-        lines.append("站位：" + ", ".join(f"{index + 1} {unit}" for index, unit in enumerate(units)))
-    lines += [
-        f"共 {int(settings.iterations)} 轮 × 每轮 {int(settings.batch)} 个候选 × {seeds} 个种子"
-        f" ≈ {int(settings.iterations) * int(settings.batch) * seeds} 场"
-        "（0 押：自身 TP 满或队友开 UB 时可 SET，AUTO 可等当前技能收招）",
-        f"每个角色最多排 {int(settings.ub_limit)} 刀（可排几刀跟着回包里的 TP 满帧条数走，刀数本来就会随打法变化）",
-        f"属性 {'满级满 Rank' if settings.to_max_attr else '沿用轴里的练度'}",
+    from .zero import zero_search_scale
+
+    search = zero_search_scale(settings.to_dict())
+    return [
+        f"{search}，每个候选 {settings.samples} 个种子，逐刀搜索上限 {settings.ub_limit} 刀/角色",
+        (f"参照路线：在目标前后 {settings.anchor_window} 帧查找队友与 Boss 的 UB，"
+         f"允许掉伤 {settings.damage_drop_pct:g}%，至少保留 {settings.min_ub_ratio_pct:g}% UB"
+         if settings.anchor_window else "参照路线搜索已关闭"),
+        "沿用输入轴练度，由程序生成完整 UB 帧，模拟时关闭 AUTO/SET。",
     ]
-    return lines
 
 
 register(ModeSpec(
     key=ZERO,
-    label="0押轴",
-    description="整场不打手动 UB，用退火逐刀决定每个角色这一刀是 O（SET）还是 X（AUTO），找伤害最高的打法。",
+    label="低押",
+    description="限制手动卡帧次数，在符合上限的方案中提高整场伤害。",
     needs_frames=False,
-    workbook_name="0押结果.xlsx",
+    workbook_name="低押结果.xlsx",
     params=ZERO_PARAMS,
     build=_zero_build,
     session=_zero_session,
     plan=_zero_plan,
 ))
+
 
 # --------------------------------------------------------------------------- 循环搜索
 CYCLE = "cycle"
@@ -721,10 +774,11 @@ def _cycle_session(save, settings, run_dir, **kwargs):
 
 CYCLE_PARAMS = (
     Param("flat_layers", "分层持平上限", "连续几层没有新高就转精调。0 跑满搜索层数。关闭精调时也跑满。", "int", 4, 0, 100),
-    Param("polish_stalls", "精调持平轮数", "从最高轴继续搜索，连续几轮没有提升就结束精调。0 只跑分层搜索。", "int", 2, 0, 20),
+    Param("polish_stalls", "精调持平轮数", "从最高轴继续搜索，连续几轮没有提升就结束精调。0 只跑分层搜索。", "int", 2, low=0),
     Param("review_seeds", "配对复测种子数", "原轴与成品使用相同种子逐场比较，0 跳过配对统计。", "int", 32, 0, 4096),
-    Param("depth", "搜索层数", "允许连续改动几步，每层重新读取事件。", "int", 4, 1, 100),
-    Param("width", "保留分支", "每层保留多少种循环继续探索。", "int", 4, 1, 32),
+    Param("timing_radius", "容错复测半径", "对成品的单刀和短窗双人操作逐帧偏移，使用全部评分种子。0 关闭。", "int", 0, 0, 24),
+    Param("depth", "搜索层数", "允许连续改动几步，每层重新读取事件。0 只执行精调。", "int", 4, 0, 100),
+    Param("width", "保留分支", "每层保留多少种循环继续探索。", "int", 4, low=1),
     Param("candidates", "每支候选", "每支的基础候选预算。最高轴另试跨窗、联动及组合。", "int", 64, 4, 1024),
 )
 register(ModeSpec(
@@ -733,6 +787,10 @@ register(ModeSpec(
     params=CYCLE_PARAMS + tuple(p for p in FRAME_PARAMS if p.name in
                                 ("battle_time", "seed", "samples", "batch_size", "timeout")),
     build=_cycle_build, session=_cycle_session,
-    plan=lambda save, s: [f"连续搜索 {s.depth} 层，每层保留 {s.width} 个分支，每支基础候选 {s.candidates} 条，最高轴加测联动。",
-                          f"精调持平轮数 {s.polish_stalls}，配对复测种子数 {s.review_seeds}。"],
+    plan=lambda save, s: [
+        f"连续搜索 {s.depth} 层，每层保留 {s.width} 个分支，每支基础候选 {s.candidates} 条，最高轴加测联动。"
+        if s.depth else f"仅执行精调，精调候选预算 {s.candidates}。",
+        f"精调持平轮数 {s.polish_stalls}，配对复测种子数 {s.review_seeds}。",
+        *([f"成品容错复测半径 {s.timing_radius} 帧。"] if s.timing_radius else []),
+    ],
 ))

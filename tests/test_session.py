@@ -10,7 +10,7 @@ from PcrTimelineTester.job import JobSettings
 from PcrTimelineTester.report import CONFIG, REPORT_JSON, REPORT_MD, RESULT_WORKBOOK, STATE
 from PcrTimelineTester.savefile import read_save
 from PcrTimelineTester.search import SearchSettings
-from PcrTimelineTester.session import CANCELLED, OK, TuneSession, workbook_summary
+from PcrTimelineTester.session import CANCELLED, OK, STOP_WORKBOOK, TuneSession, workbook_summary
 
 from conftest import FakeClient, hills, make_save
 
@@ -66,7 +66,7 @@ def test_session_writes_the_whole_run_folder(tmp_path):
         workbook.close()
 
 
-def test_cancelled_session_writes_reports_but_no_workbook(tmp_path):
+def test_cancelled_session_writes_reports_and_stop_workbook(tmp_path):
     frames = [[470, 1000], [500, 1100], [600, 1200], [700, 1300], [800, 1400]]
     save, session, _logs = _session(tmp_path, frames, {(0, 0): (480, 1000.0)})
     session.cancel()
@@ -77,7 +77,8 @@ def test_cancelled_session_writes_reports_but_no_workbook(tmp_path):
     assert (run_dir / REPORT_JSON).is_file()
     assert (run_dir / REPORT_MD).is_file()
     assert not (run_dir / RESULT_WORKBOOK).exists()
-    assert session.workbook is None
+    assert session.workbook == run_dir / STOP_WORKBOOK
+    assert session.workbook.is_file()
     summary = json.loads((run_dir / REPORT_JSON).read_text(encoding="utf-8"))
     assert summary["cancelled"] is True
     assert summary["written"] == 0

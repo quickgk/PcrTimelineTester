@@ -4,8 +4,8 @@
   温度再按「观测到的 |delta| 滑动平均」缩放，评分量级大时不至于只能下坡；
 * 邻域算子按概率挑一种：单点替换、双点互换、链式替换、手动指定，
   链式替换的长度上限就是「链长范围」（一步最多联动几处）；
-* 接受准则：``delta >= 0`` 直接接受，否则以 ``exp(delta / T)`` 的概率接受
-  （delta 用评分差，评分见 ``Evaluation.score``）；
+* 接受准则先比较多种子中的胜利层级，再对同层候选按 ``exp(delta / T)`` 接受；
+  伤害差值使用 ``Evaluation.score``，并按候选批次的中位差值缩放温度；
 * 允许把已经算过的基因记在表里直接复用它的分数，可选「允许重复状态」。
 
 本模块只依赖 ``ga`` 包已有的基因表示、评估器和指纹。
@@ -14,10 +14,12 @@
 from __future__ import annotations
 
 from .recovery import verifying
+from .bootstrap import disable_client_modes, materialize_saved_modes
 
 from dataclasses import dataclass, field, replace
 import math
 import random
+import statistics
 import threading
 import time
 
@@ -36,6 +38,10 @@ from .ga.settings import GaSettings
 
 class AnnealCancelled(RuntimeError):
     """用户按了停止。"""
+
+    def __init__(self, state: "AnnealState | None" = None) -> None:
+        super().__init__("已停止")
+        self.state = state
 
 
 # --------------------------------------------------------------------- 设置
@@ -208,6 +214,8 @@ class AnnealState:
 
     iteration: int = 0
     temperature: float = 0.0
+    current: Candidate | None = None
+    score_scale: float = 0.0
     best: Candidate | None = None
     best_iteration: int = 0
     simulations: int = 0
@@ -221,6 +229,8 @@ class AnnealState:
         return {
             "iteration": int(self.iteration),
             "temperature": float(self.temperature),
+            "current": None if self.current is None else self.current.to_dict(),
+            "score_scale": float(self.score_scale),
             "best": None if self.best is None else self.best.to_dict(),
             "best_iteration": int(self.best_iteration),
             "simulations": int(self.simulations),
@@ -234,9 +244,12 @@ class AnnealState:
     @classmethod
     def from_dict(cls, data: dict) -> "AnnealState":
         best = data.get("best")
+        current = data.get("current")
         return cls(
             iteration=int(data.get("iteration", 0)),
             temperature=float(data.get("temperature", 0.0)),
+            current=None if current is None else Candidate.from_dict(current),
+            score_scale=float(data.get("score_scale", 0.0)),
             best=None if best is None else Candidate.from_dict(best),
             best_iteration=int(data.get("best_iteration", 0)),
             simulations=int(data.get("simulations", 0)),
@@ -382,6 +395,35 @@ def temperature_at(settings: AnnealSettings, start: float, progress: float) -> f
     return max(1e-9, start * ratio)
 
 
+def _win_count(evaluation: Evaluation) -> int:
+    return sum(sample.result == 0 for sample in evaluation.samples) if evaluation.samples else int(evaluation.result == 0)
+
+
+def _evaluation_key(evaluation: Evaluation, battle_time: float) -> tuple[int, float]:
+    return _win_count(evaluation), evaluation.score(battle_time)
+
+
+def manual_acceptance_probability(
+    current: Evaluation,
+    candidate: Evaluation,
+    *,
+    current_score: float,
+    candidate_score: float,
+    temperature: float,
+) -> float:
+    """先保留胜利层级，再按指数规则比较同层候选。"""
+    current_wins = _win_count(current)
+    candidate_wins = _win_count(candidate)
+    if candidate_wins != current_wins:
+        return 1.0 if candidate_wins > current_wins else 0.0
+    delta = candidate_score - current_score
+    if delta >= 0:
+        return 1.0
+    if temperature <= 0:
+        return 0.0
+    return math.exp(max(-50.0, delta / temperature))
+
+
 def anneal(
     initial: Genome,
     *,
@@ -396,25 +438,24 @@ def anneal(
     cancelled=lambda: False,
     resume: AnnealState | None = None,
     fixed_lengths: bool = False,
+    on_checkpoint=None,
 ) -> tuple[AnnealState, list[dict]]:
     """跑一次退火；返回 (最终状态, 日志行)。"""
     rng = random.Random(rng_seed)
     history: list[dict] = []
     cache: dict[Genome, Evaluation] = {initial: baseline}
-    # 观察到的「变差的幅度」的滑动平均：温度按它缩放，才能既接受得起上坡步、
-    # 又不至于在几亿伤害的尺度上变成纯随机游走。
-    scale = 0.0
-    scale_count = 0
-    current = initial
-    current_eval = baseline
-    score = current_eval.score(battle_time)
-
     state = resume or AnnealState()
+    current_candidate = state.current or Candidate(genome=initial, evaluation=baseline)
+    current = current_candidate.genome
+    current_eval = current_candidate.evaluation
+    scale = max(0.0, float(state.score_scale))
+    score = current_eval.score(battle_time)
     best = state.best
-    if best is None or best.evaluation.score(battle_time) < score:
-        best = Candidate(genome=initial, evaluation=current_eval)
+    if best is None or _evaluation_key(current_eval, battle_time) > _evaluation_key(best.evaluation, battle_time):
+        best = Candidate(genome=current, evaluation=current_eval)
         state = replace(state, best=best, best_iteration=0)
     best_score = best.evaluation.score(battle_time)
+    best_key = _evaluation_key(best.evaluation, battle_time)
 
     start_temperature = settings.initial_temperature
     total = int(settings.iterations)
@@ -428,12 +469,11 @@ def anneal(
     neighbors = iter(point_neighbors(best.genome, pools))
     while iteration < total:
         if cancelled():
-            raise AnnealCancelled()
+            raise AnnealCancelled(state)
         count = min(width, total - iteration, settings.report_every - iteration % settings.report_every)
         iteration += count
         progress = iteration / max(1, total)
         ratio = temperature_at(settings, start_temperature, progress)
-        temperature = max(1e-9, ratio * (scale if scale_count else 1.0))
         proposals = {}
         duplicates = 0
         if settings.swap_chance > 0 and (count > 1 or iteration % 2 == 0):
@@ -458,27 +498,47 @@ def anneal(
         state = replace(state, iteration=iteration, exact_duplicates=state.exact_duplicates + duplicates,
                         simulations=state.simulations + len(missing) * settings.samples)
         if not proposals:
+            if on_checkpoint is not None:
+                on_checkpoint(state)
             continue
-        candidate = max(proposals, key=lambda genome: cache[genome].score(battle_time))
+        score_deltas = [
+            abs(cache[genome].score(battle_time) - score)
+            for genome in proposals
+            if _win_count(cache[genome]) == _win_count(current_eval)
+            and cache[genome].score(battle_time) != score
+        ]
+        if score_deltas:
+            observed_scale = statistics.median(score_deltas)
+            scale = observed_scale if scale <= 0 else 0.85 * scale + 0.15 * observed_scale
+        temperature = max(1e-9, ratio * (scale if scale > 0 else 1.0))
+        candidate = max(
+            proposals,
+            key=lambda genome: (_win_count(cache[genome]), cache[genome].score(battle_time)),
+        )
         operator, candidate_eval = proposals[candidate], cache[candidate]
         candidate_score = candidate_eval.score(battle_time)
-        best_previous = best_score
-        delta = candidate_score - score
-        if delta < 0:
-            step = abs(float(delta))
-            scale_count += 1
-            scale += (step - scale) / scale_count if scale_count > 1 else step - scale
-        accepted = delta >= 0 or rng.random() < math.exp(delta / max(1e-9, temperature))
+        best_previous = best_key
+        probability = manual_acceptance_probability(
+            current_eval,
+            candidate_eval,
+            current_score=score,
+            candidate_score=candidate_score,
+            temperature=temperature,
+        )
+        accepted = rng.random() < probability
         if accepted:
             current, current_eval, score = candidate, candidate_eval, candidate_score
             state = replace(state, accepted=state.accepted + 1)
-            if candidate_score > best_score:
+            candidate_key = _evaluation_key(candidate_eval, battle_time)
+            if candidate_key > best_key:
                 best_score = candidate_score
+                best_key = candidate_key
                 best = Candidate(genome=candidate, evaluation=candidate_eval)
                 neighbors = iter(point_neighbors(best.genome, pools))
                 log(
-                    f"第 {iteration} 次迭代：{_fmt(candidate_score)}（{operator} 换来的新高，"
-                    f"相对基线 {_signed(candidate_eval.mean_damage - baseline.mean_damage)}）"
+                    f"第 {iteration} 次迭代：{operator}，搜索评分 {_fmt(candidate_score)}，"
+                    f"整场伤害均值 {candidate_eval.mean_damage:,.0f}，"
+                    f"相对基线 {_signed(candidate_eval.mean_damage - baseline.mean_damage)}"
                 )
         else:
             state = replace(state, rejected=state.rejected + 1)
@@ -486,9 +546,14 @@ def anneal(
             state,
             iteration=iteration,
             temperature=temperature,
+            current=Candidate(genome=current, evaluation=current_eval),
+            score_scale=scale,
             best=best,
-            best_iteration=iteration if candidate_score > best_previous else state.best_iteration,
+            best_iteration=iteration if _evaluation_key(candidate_eval, battle_time) > best_previous
+            else state.best_iteration,
         )
+        if on_checkpoint is not None:
+            on_checkpoint(state)
         if iteration % max(1, int(settings.report_every)) == 0:
             entry = {
                 "iteration": iteration,
@@ -563,6 +628,7 @@ class AnnealJob:
         self.rounds: list[AnnealRound] = []
         self.export: dict | None = None
         self._resumed = False
+        self._best_by_damage = None
         self._ga = GaJob(
             save,
             settings.ga_equivalent(),
@@ -603,9 +669,25 @@ class AnnealJob:
     def close(self) -> None:
         self._ga.close()
 
+    def _checkpoint(self, state):
+        self.state = state
+        best = state.best
+        if best and (self._best_by_damage is None or
+                     best.evaluation.mean_damage > self._best_by_damage.evaluation.mean_damage):
+            self._best_by_damage = best
+
+    def recovery_axis(self):
+        return self._ga.semantic_recovery(self.prepared, self.baseline, self._best_by_damage)
+
     # ------------------------------------------------------------------ 主流程
     def run(self) -> dict:
         started = time.monotonic()
+        materialize_saved_modes(
+            self.save, endpoint=self.settings.endpoint, battle_time=self.settings.battle_time,
+            seed=self.settings.seed, timeout=self.settings.timeout, log=self.log,
+            resume=self._resumed, require_frames=False,
+        )
+        disable_client_modes(self._ga._evaluator)
         self._prepare()
         prepared, baseline = self._evaluate_initial(self.prepared)
         self.prepared = prepared
@@ -630,22 +712,29 @@ class AnnealJob:
                     f"--- 第 {index}{' 轮' if unlimited else f'/{planned} 轮'}：随机种子 {seed}，"
                     f"{'从检查点继续' if resume else '重新起跑'} ---"
                 )
-            state, history = anneal(
-                prepared.initial,
-                settings=self.settings,
-                evaluator=self.evaluator,
-                prefix=prepared.prefix,
-                pools=prepared.pools,
-                baseline=baseline,
-                battle_time=float(self.settings.battle_time),
-                rng_seed=seed,
-                log=self.log,
-                cancelled=lambda: self.cancelled_requested,
-                resume=resume,
-                fixed_lengths=prepared.roles is not None,
-            )
+            try:
+                state, history = anneal(
+                    prepared.initial,
+                    settings=self.settings,
+                    evaluator=self.evaluator,
+                    prefix=prepared.prefix,
+                    pools=prepared.pools,
+                    baseline=baseline,
+                    battle_time=float(self.settings.battle_time),
+                    rng_seed=seed,
+                    log=self.log,
+                    cancelled=lambda: self.cancelled_requested,
+                    resume=resume,
+                    fixed_lengths=prepared.roles is not None,
+                    on_checkpoint=self._checkpoint,
+                )
+            except AnnealCancelled as exc:
+                if exc.state is not None:
+                    self.state = exc.state
+                raise
             self.history.extend(history)
             score = state.best.evaluation.score(float(self.settings.battle_time)) if state.best else float("-inf")
+            rank = _evaluation_key(state.best.evaluation, float(self.settings.battle_time)) if state.best else (-1, score)
             self.rounds.append(
                 AnnealRound(
                     round=index,
@@ -658,11 +747,11 @@ class AnnealJob:
                 )
             )
             previous = (
-                best_state.best.evaluation.score(float(self.settings.battle_time))
+                _evaluation_key(best_state.best.evaluation, float(self.settings.battle_time))
                 if best_state is not None and best_state.best is not None
-                else float("-inf")
+                else (-1, float("-inf"))
             )
-            if best_state is None or score > previous:
+            if best_state is None or rank > previous:
                 best_state = state
                 stale_rounds = 0
             else:
@@ -678,20 +767,32 @@ class AnnealJob:
         with verifying([], self.state.best.evaluation.mean_damage if self.state and self.state.best else 0,
                        semantic=best_lanes, sequence=prepared.roles):
             replay_eval, frames = self.evaluator.replay(best_lanes, prepared.roles)
-        self.log(f"导出前复核：期望伤害 {replay_eval.mean_damage:,} × 战斗帧 {replay_eval.frames}")
+            best_eval = self.state.best.evaluation
+            if (replay_eval.mean_damage != best_eval.mean_damage
+                    or replay_eval.score(self.settings.battle_time) != best_eval.score(self.settings.battle_time)
+                    or replay_eval.ub_counts != best_eval.ub_counts
+                    or (best_eval.actual_damage is not None and replay_eval.actual_damage != best_eval.actual_damage)
+                    or (best_eval.expected_damage is not None
+                        and replay_eval.expected_damage != best_eval.expected_damage)):
+                raise ValueError(f"候选搜索与独立回放不一致（搜索 {best_eval.mean_damage:,.0f}，"
+                                 f"复核 {replay_eval.mean_damage:,.0f}），请检查算器和战斗设置。")
+        self.log(f"导出前复核：评分伤害均值 {replay_eval.mean_damage:,.0f}，"
+                 f"存档种子 {self.settings.seed} 实伤 {replay_eval.actual_damage:,}，战斗帧 {replay_eval.frames}")
         sequence = prepared.roles
         self.export = {
             "lanes": [list(lane) for lane in best_lanes],
             "sequence": list(sequence) if sequence is not None else None,
             "frames": [list(row) for row in frames],
             "damage": round(replay_eval.mean_damage),
+            "actual_damage": replay_eval.actual_damage,
+            "expected_damage": replay_eval.expected_damage,
             "frames_count": int(replay_eval.frames),
             "result": int(replay_eval.result),
             "ub_counts": list(replay_eval.ub_counts),
         }
         summary = self.summary(time.monotonic() - started)
         self.log(
-            f"=== 退火完成：期望伤害 {summary['final']:,}（基线 {summary['baseline']:,}，"
+            f"=== 退火完成：评分伤害均值 {summary['final']:,}（基线 {summary['baseline']:,}，"
             f"{_signed(summary['final'] - summary['baseline'])}）/ {summary['iterations']} 次迭代 / "
             f"{summary['simulations']} 场 / 用时 {summary['elapsed_s']:.1f}s ==="
         )
@@ -728,7 +829,7 @@ class AnnealJob:
             "seed": int(self.settings.seed),
             "samples": int(self.settings.samples),
             "anneal": self.settings.to_dict(),
-            "profile": self.settings.ga_equivalent().conversion_profile.to_dict(),
+            "profile": self._ga.settings.conversion_profile.to_dict(),
             "iterations": int(state.iteration) if state else 0,
             "total_iterations": int(self.settings.iterations),
             "best_iteration": int(state.best_iteration) if state else 0,
@@ -739,7 +840,7 @@ class AnnealJob:
             "rounds": [item.to_dict() for item in self.rounds],
             "baseline": round(self.baseline.mean_damage) if self.baseline else 0,
             "baseline_frames": int(self.baseline.frames) if self.baseline else 0,
-            "final": round(best.evaluation.mean_damage) if best else 0,
+            "final": self.export["damage"] if self.export else (round(best.evaluation.mean_damage) if best else 0),
             "best_score": float(best.evaluation.score(float(self.settings.battle_time))) if best else 0.0,
             "history": list(self.history),
             "export": self.export,
@@ -751,26 +852,26 @@ class AnnealJob:
         }
 
     def state_dict(self) -> dict:
+        from dataclasses import asdict
+        axis = self.recovery_axis()
         return {
+            "highest_axis": asdict(axis) if axis else None,
             "mode": "anneal",
             "expected_damage": self._ga.expected_damage,
             "prepared": None if self.prepared is None else self.prepared.to_dict(),
             "state": None if self.state is None else self.state.to_dict(),
+            "best_by_damage": self._best_by_damage.to_dict() if self._best_by_damage else None,
             "history": list(self.history),
             "rounds": [item.to_dict() for item in self.rounds],
-            "baseline": None
-            if self.baseline is None
-            else {
-                "damage": int(self.baseline.damage),
-                "frames": int(self.baseline.frames),
-                "result": int(self.baseline.result),
-                "ub_counts": list(self.baseline.ub_counts),
-            },
+            "baseline": self.baseline.to_dict() if self.baseline else None,
             "export": self.export,
         }
 
     def apply_state(self, data: dict) -> None:
         from .ga.job import GaPrepared
+        from .recovery import RecoveryAxis
+        if data.get("highest_axis"):
+            self._ga._prior_axis = RecoveryAxis(**data["highest_axis"])
 
         self._ga.expected_damage = bool(data.get("expected_damage", False))
         prepared = data.get("prepared")
@@ -779,7 +880,7 @@ class AnnealJob:
             self._ga.prepared = self.prepared
         state = data.get("state")
         if state:
-            self.state = AnnealState.from_dict(state)
+            self._checkpoint(AnnealState.from_dict(state))
             self._resumed = True
             best = self.state.best
             if best is not None:
@@ -787,6 +888,9 @@ class AnnealJob:
                     f"续跑：从第 {self.state.iteration}/{int(self.settings.iterations)} 次迭代继续"
                     f"（最优 {best.evaluation.damage:,}，第 {self.state.best_iteration} 次产生）"
                 )
+        saved_best = data.get("best_by_damage")
+        if saved_best:
+            self._best_by_damage = Candidate.from_dict(saved_best)
         self.history = list(data.get("history") or [])
         self.rounds = [
             AnnealRound(
@@ -802,12 +906,7 @@ class AnnealJob:
         ]
         baseline = data.get("baseline")
         if baseline:
-            self.baseline = Evaluation(
-                damage=int(baseline.get("damage", 0)),
-                frames=int(baseline.get("frames", 0)),
-                result=int(baseline.get("result", 0)),
-                ub_counts=tuple(int(value) for value in baseline.get("ub_counts") or ()),
-            )
+            self.baseline = Evaluation.from_dict(baseline)
         self.export = data.get("export")
 
 

@@ -123,6 +123,15 @@ def test_request_body_matches_server_contract(monkeypatch):
     assert item["CalcStats"] == 3
     assert item["NeedOnceResult"] is True   # 期望伤害要靠 OnceResult
 
+
+def test_request_preserves_saved_set_mode(monkeypatch):
+    server = Server()
+    install(monkeypatch, server)
+    context = {**CONTEXT, "IsSetMode": True}
+    with SimulatorClient(context=context) as client:
+        client.evaluate_one(AXIS)
+    assert server.calls[0][0]["IsSetMode"] is True
+
 def test_metric_prefers_expected_damage(monkeypatch):
     """期望伤害来自 OnceResult.exceptDamage；实战伤害仍然单独保留。"""
     def handler(request: httpx.Request) -> httpx.Response:

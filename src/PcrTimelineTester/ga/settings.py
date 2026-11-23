@@ -64,6 +64,8 @@ class GaSettings:
     fixed_ub_counts: tuple[int, ...] = (0,) * ROLE_COUNT
     extra_genes: Genome = EMPTY_GENOME
     legacy_ub: bool | None = None
+    consider_set: bool = False
+    consider_auto: bool = False
     own_skill: bool = True
     other_skill: bool = False
     delay: int = 3
@@ -82,7 +84,7 @@ class GaSettings:
             raise ValueError("超时秒数必须大于 0")
         object.__setattr__(self, "fixed_ub_counts", _zero_counts(self.fixed_ub_counts))
         object.__setattr__(self, "extra_genes", genome_from_rows(list(self.extra_genes)))
-        integer(self.delay, "退避帧数", 1)
+        integer(self.delay, "UB 延迟候选帧数")
         integer(self.restarts, "重启轮数", 1)
         if self.restarts > 20:
             raise ValueError("重启轮数最多 20")
@@ -152,6 +154,8 @@ class GaSettings:
             "fixed_ub_counts": list(self.fixed_ub_counts),
             "extra_genes": [list(lane) for lane in self.extra_genes],
             "legacy_ub": self.legacy_ub,
+            "consider_set": self.consider_set,
+            "consider_auto": self.consider_auto,
             "own_skill": self.own_skill,
             "other_skill": self.other_skill,
             "delay": self.delay,

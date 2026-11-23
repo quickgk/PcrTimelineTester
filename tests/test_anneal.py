@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import random
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from PcrTimelineTester.anneal import (
     AnnealSettings,
     AnnealState,
     anneal,
+    manual_acceptance_probability,
     mutate,
     temperature_at,
 )
@@ -50,7 +52,8 @@ class FakeEvaluator:
         self.battles += len(genomes)
         self.requested.extend(tuple(tuple(lane) for lane in genome) for genome in genomes)
         return [
-            Evaluation(self._damage(genome), self.frames, 0, tuple(len(lane) for lane in genome))
+            Evaluation(self._damage(genome), self.frames, 0, tuple(len(lane) for lane in genome),
+                       actual_damage=43210, expected_damage=self._damage(genome))
             for genome in genomes
         ]
 
@@ -58,7 +61,8 @@ class FakeEvaluator:
         self.calls.append(("replay", tuple(tuple(lane) for lane in lanes)))
         self.battles += 1
         return (
-            Evaluation(self._damage(lanes), self.frames, 0, tuple(len(lane) for lane in lanes)),
+            Evaluation(self._damage(lanes), self.frames, 0, tuple(len(lane) for lane in lanes),
+                       actual_damage=43210, expected_damage=self._damage(lanes)),
             [[float(index * 10)] for index in range(ROLE_COUNT)],
         )
 
@@ -100,6 +104,25 @@ def test_temperature_falls_geometrically() -> None:
     assert values[0] == pytest.approx(1.0)
     assert values[-1] == pytest.approx(0.01, rel=1e-6)
     assert all(later < earlier for earlier, later in zip(values, values[1:]))
+
+
+def test_manual_acceptance_preserves_win_tier_before_damage() -> None:
+    won = Evaluation(900, 5000, 0, (1,) * ROLE_COUNT)
+    lost_with_more_raw_damage = Evaluation(1000, 5400, 1, (1,) * ROLE_COUNT)
+    lost = Evaluation(800, 5400, 1, (1,) * ROLE_COUNT)
+    won_by_more = Evaluation(1000, 5000, 0, (1,) * ROLE_COUNT)
+    assert manual_acceptance_probability(
+        won, lost_with_more_raw_damage, current_score=10_000, candidate_score=20_000, temperature=1
+    ) == 0
+    assert manual_acceptance_probability(
+        lost, won, current_score=800, candidate_score=900, temperature=1
+    ) == 1
+    assert manual_acceptance_probability(
+        won, won_by_more, current_score=900, candidate_score=1000, temperature=1
+    ) == 1
+    assert manual_acceptance_probability(
+        won_by_more, won, current_score=1000, candidate_score=900, temperature=100
+    ) == pytest.approx(math.exp(-1))
 
 
 def test_every_operator_returns_a_valid_genome() -> None:
@@ -230,6 +253,8 @@ def test_job_state_round_trip(tmp_path) -> None:
     assert resumed.state is not None
     assert resumed.state.iteration == summary["iterations"]
     assert resumed.prepared is not None
+    assert resumed.state.current is not None
+    assert resumed.state.score_scale >= 0
 
 
 def test_session_writes_artifacts(tmp_path) -> None:
@@ -251,9 +276,12 @@ def test_session_writes_artifacts(tmp_path) -> None:
     assert session.workbook is not None and Path(session.workbook).exists()
     config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
     assert config["mode"] == "anneal"
+    saved = modes.get("anneal").read_save(session.workbook)
+    assert saved.raw["totalDamage"] == 43210
+    assert saved.raw["exceptDamage"] == session.summary["export"]["expected_damage"] // 10000
 
 
-def test_session_cancel_leaves_no_workbook(tmp_path) -> None:
+def test_session_cancel_writes_stop_workbook(tmp_path) -> None:
     save = _save(tmp_path)
     run_dir = tmp_path / "run"
 
@@ -265,7 +293,8 @@ def test_session_cancel_leaves_no_workbook(tmp_path) -> None:
             return ConvertedAxis(tuple((index + 1,) for index in range(ROLE_COUNT)), roles)
 
         def replay(self, lanes, roles=None):
-            return Evaluation(1000, 1800, 0, (1,) * ROLE_COUNT), [[0.0]] * ROLE_COUNT
+            return Evaluation(23000, 1800, 0, (1,) * ROLE_COUNT, actual_damage=1234,
+                              expected_damage=23000), [[0.0]] * ROLE_COUNT
 
         def lanes_to_frames(self, lanes, roles=None, *, profile=None):
             return [[float(index)] for index in range(len(lanes))]
@@ -287,7 +316,10 @@ def test_session_cancel_leaves_no_workbook(tmp_path) -> None:
         session.cancel()
         code = session.run()
     assert code == 130
-    assert session.workbook is None
+    assert session.workbook == run_dir / "停止时最高结果.xlsx"
+    assert session.workbook.is_file()
+    saved = modes.get("anneal").read_save(session.workbook)
+    assert saved.raw["totalDamage"] == 1234 and saved.raw["exceptDamage"] == 2
     assert not (run_dir / "退火结果.xlsx").exists()
 
 

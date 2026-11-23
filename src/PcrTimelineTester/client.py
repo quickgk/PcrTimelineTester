@@ -7,7 +7,10 @@ group instead of being counted as zero damage.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
+import hashlib
+import json
 import math
 from typing import Callable
 from urllib.parse import urlsplit, urlunsplit
@@ -19,6 +22,7 @@ from .savefile import FrameAxis
 DEFAULT_CALC_STATS = 3         # Core | UBTime — enough for Stats.TotalDamage
 FULL_CALC_STATS = 511          # every statistics flag; slow but complete
 DEFAULT_ENDPOINT = "http://127.0.0.1:8080/simulate"
+MEMORY_CACHE_LIMIT_BYTES = 64 * 1024 * 1024
 
 
 class TuneError(RuntimeError):
@@ -50,6 +54,7 @@ class BattleOutcome:
 
     warnings: tuple[str, ...] = ()
     first_expected: float | None = None
+    unit_ids: tuple[int, ...] = ()
 
     @property
     def is_expected(self) -> bool:
@@ -141,6 +146,12 @@ class SimulatorClient:
         self.batch_size = max(1, int(batch_size))
         self.calc_stats = int(calc_stats)
         self.log = log
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self._response_cache: OrderedDict[str, tuple[dict, int]] = OrderedDict()
+        self._response_cache_size = 0
+        self.pending_battles = 0
+        self.submitted_battles = 0
         self.http = httpx.Client(timeout=httpx.Timeout(float(timeout), connect=min(15.0, float(timeout))))
         self.battles = 0
 
@@ -167,8 +178,8 @@ class SimulatorClient:
             "SemanUBSequenceData": [],
             "UseSequenceUB": False,
             "IsSemanMode": False,
-            "IsAutoMode": False,
-            "IsSetMode": False,
+            "IsAutoMode": bool(self.context.get("IsAutoMode", False)),
+            "IsSetMode": bool(self.context.get("IsSetMode", False)),
             # 期望伤害走 OnceResult（API.md §2.6：OnceResult 需要 NeedOnceResult=true）。
             "NeedOnceResult": True,
         }
@@ -177,6 +188,8 @@ class SimulatorClient:
         responses: list[dict] = []
         for start in range(0, len(requests), self.batch_size):
             chunk = requests[start:start + self.batch_size]
+            self.submitted_battles += len(chunk)
+            self.pending_battles += len(chunk)
             try:
                 response = self.http.post(self.endpoint, json=chunk)
                 response.raise_for_status()
@@ -189,6 +202,8 @@ class SimulatorClient:
                 raise TuneError(f"接口请求失败（{type(exc).__name__}：{exc}）") from exc
             except ValueError as exc:
                 raise TuneError("接口回包无法解析为 JSON") from exc
+            finally:
+                self.pending_battles -= len(chunk)
             if not isinstance(payload, list):
                 raise TuneError("接口回包必须是数组（请求是数组，回包也应是数组）")
             if len(payload) != len(chunk):
@@ -196,6 +211,79 @@ class SimulatorClient:
             responses.extend(payload)
             self.battles += len(chunk)
         return responses
+
+    @staticmethod
+    def _cacheable(request: dict, result: dict) -> bool:
+        if not isinstance(result, dict):
+            return False
+        settings = request.get("Settings") or {}
+        stats = result.get("Stats") or {}
+        damage = stats.get("TotalDamage") if isinstance(stats, dict) else None
+        return (
+            result.get("Success") is True
+            and type(result.get("CurrentSeed")) is int
+            and result.get("CurrentSeed") == settings.get("RandomSeed")
+            and isinstance(damage, (int, float))
+            and not isinstance(damage, bool)
+            and math.isfinite(float(damage))
+        )
+
+    def _remember_response(self, key: str, response: dict) -> None:
+        try:
+            size = len(json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        except (TypeError, ValueError, OverflowError):
+            return
+        if size > MEMORY_CACHE_LIMIT_BYTES:
+            return
+        previous = self._response_cache.pop(key, None)
+        if previous is not None:
+            self._response_cache_size -= previous[1]
+        self._response_cache[key] = (response, size)
+        self._response_cache_size += size
+        while self._response_cache_size > MEMORY_CACHE_LIMIT_BYTES:
+            _old_key, (_old_response, old_size) = self._response_cache.popitem(last=False)
+            self._response_cache_size -= old_size
+
+    def _post_cached(self, requests: list[dict]) -> list[dict]:
+        if not requests:
+            return []
+        try:
+            keys = [
+                hashlib.sha512(json.dumps(
+                    {"endpoint": self.endpoint, "request": request},
+                    ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+                ).encode("utf-8")).hexdigest()
+                for request in requests
+            ]
+        except (TypeError, ValueError, OverflowError):
+            return self._post(requests)
+        results: list[dict | None] = [None] * len(requests)
+        pending: dict[str, tuple[dict, list[int]]] = {}
+        for index, (request, key) in enumerate(zip(requests, keys, strict=True)):
+            cached = self._response_cache.get(key)
+            if cached is not None:
+                self._response_cache.move_to_end(key)
+                results[index] = cached[0]
+                self.cache_hits += 1
+            elif key in pending:
+                pending[key][1].append(index)
+                self.cache_hits += 1
+            else:
+                pending[key] = (request, [index])
+
+        if pending:
+            entries = list(pending.items())
+            responses = self._post([entry[1][0] for entry in entries])
+            for (key, (request, indices)), response in zip(entries, responses, strict=True):
+                self.cache_misses += 1
+                if self._cacheable(request, response):
+                    self._remember_response(key, response)
+                for index in indices:
+                    results[index] = response
+
+        if any(result is None for result in results):
+            raise TuneError("模拟缓存没有填满本批结果")
+        return [result for result in results if result is not None]
 
     def _outcome(self, result: object, seed: int, index: int) -> BattleOutcome:
         if not isinstance(result, dict):
@@ -227,27 +315,39 @@ class SimulatorClient:
             ub_frames=_ub_frames(stats),
             warnings=tuple((result.get("OnceResult") or {}).get("warnings") or ()),
             first_expected=expected,
+            unit_ids=tuple(
+                int(player["unitId"])
+                for player in result.get("PlayerList", [])
+                if isinstance(player, dict) and isinstance(player.get("unitId"), int)
+            ),
         )
 
     # -------------------------------------------------------------- evaluate
 
     def evaluate(self, candidates: list[FrameAxis]) -> list[BattleOutcome]:
         """Battle every candidate on every sample seed, return mean damage."""
+        return self._evaluate_with_retry(candidates, use_cache=True)
+
+    def evaluate_fresh(self, candidates: list[FrameAxis]) -> list[BattleOutcome]:
+        """Replay candidates against the simulator without reading or writing the cache."""
+        return self._evaluate_with_retry(candidates, use_cache=False)
+
+    def _evaluate_with_retry(self, candidates: list[FrameAxis], *, use_cache: bool) -> list[BattleOutcome]:
         if not candidates:
             return []
         try:
-            return self._evaluate(candidates)
+            return self._evaluate(candidates, use_cache=use_cache)
         except _StatsMissing:
             if self.calc_stats == FULL_CALC_STATS:
                 raise TuneError("接口回包里没有 Stats.TotalDamage（CalcStats 已经是 511）") from None
             self.log(f"警告：CalcStats={self.calc_stats} 时回包没有 Stats，自动改用 {FULL_CALC_STATS} 重试一次")
             self.calc_stats = FULL_CALC_STATS
             try:
-                return self._evaluate(candidates)
+                return self._evaluate(candidates, use_cache=use_cache)
             except _StatsMissing:
                 raise TuneError("接口回包里没有 Stats.TotalDamage（CalcStats 已经是 511）") from None
 
-    def _evaluate(self, candidates: list[FrameAxis]) -> list[BattleOutcome]:
+    def _evaluate(self, candidates: list[FrameAxis], *, use_cache: bool = True) -> list[BattleOutcome]:
         requests: list[dict] = []
         seeds: list[int] = []
         owners: list[int] = []
@@ -256,7 +356,7 @@ class SimulatorClient:
                 requests.append(self.request_for(frames, seed))
                 seeds.append(seed)
                 owners.append(owner)
-        responses = self._post(requests)
+        responses = self._post_cached(requests) if use_cache else self._post(requests)
         grouped: dict[int, list[BattleOutcome]] = {}
         for owner, seed, request_index, result in zip(owners, seeds, range(1, len(requests) + 1), responses):
             grouped.setdefault(owner, []).append(self._outcome(result, seed, request_index))
@@ -287,7 +387,7 @@ class SimulatorClient:
         seed = self.seeds[0]
         request = self.request_for(frames, seed)
         request["CalcStats"] = FULL_CALC_STATS
-        result = self._post([request])[0]
+        result = self._post_cached([request])[0]
         try:
             self._outcome(result, seed, 1)
         except _StatsMissing:

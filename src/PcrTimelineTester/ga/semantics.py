@@ -149,6 +149,8 @@ def search_pools(
     own_skill: bool,
     other_skill: bool,
     delay: int,
+    consider_set: bool = False,
+    consider_auto: bool = False,
 ) -> Genome:
     """每个角色可用的基因池：原轴基因 + 显式追加 + 退避值 + 技能族。"""
     pools = []
@@ -164,6 +166,14 @@ def search_pools(
             for target in range(ROLE_COUNT + 1):
                 base = 10000 + target * 1000 + (900 if target == role else 100)
                 values.update((base, base + 10))
+        if consider_set:
+            values.update(
+                10000 + target * 1000 + 100
+                for target in range(ROLE_COUNT)
+                if target != role
+            )
+        if consider_auto:
+            values.add(10000 + role * 1000 + 900)
         targets = [role] if own_skill else []
         if other_skill:
             targets.extend(target for target in range(ROLE_COUNT + 1) if target != role)

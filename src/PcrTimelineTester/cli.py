@@ -205,6 +205,10 @@ def _ga_settings(args: argparse.Namespace, save: SaveFile) -> GaSettings:
             values[name] = float(value)
     if getattr(args, "legacy_ub", False):
         values["legacy_ub"] = True
+    if getattr(args, "consider_set", False):
+        values["consider_set"] = True
+    if getattr(args, "consider_auto", False):
+        values["consider_auto"] = True
     if getattr(args, "no_own_skill", False):
         values["own_skill"] = False
     if getattr(args, "other_skill", False):
@@ -346,13 +350,28 @@ def _command_inspect(args: argparse.Namespace) -> int:
 
 def _command_probe(args: argparse.Namespace) -> int:
     mode = getattr(args, "mode", "frame") or "frame"
-    save = mode_registry.get(mode).read_save(_path(args.excel))
+    spec = mode_registry.get(mode)
+    save = spec.read_save(_path(args.excel))
     if mode == "ga":
         return _probe_ga(save, _ga_settings(args, save))
+    if mode == mode_registry.ZERO:
+        from .zero import ZeroEvaluator
+
+        settings = spec.from_values({**_arg_overrides(spec, args), **_overrides(args)}, save)
+        if args.endpoint:
+            settings = settings.with_changes(endpoint=args.endpoint)
+        print(f"接口 {settings.endpoint}，战斗 {settings.battle_time} 秒，种子 {settings.seed}")
+        with ZeroEvaluator(save, settings) as evaluator:
+            score = evaluator.evaluate_reference()
+        actual = "未返回" if score.first_damage is None else f"{score.first_damage:,}"
+        print(f"接口正常：期望伤害 {score.damage:,.1f} / 首种子实战伤害 {actual} / "
+              f"战斗帧 {score.frames} / 结果 {result_name(score.result)}")
+        return 0
     settings = _job_settings(args, save)
     print(f"接口 {settings.endpoint}，战斗 {settings.battle_time} 秒，种子 {settings.seed}")
+    context = save.request_context(battle_time=settings.battle_time, battle_seed=settings.seed)
     client = SimulatorClient(
-        context=save.request_context(battle_time=settings.battle_time, battle_seed=settings.seed),
+        context=context,
         endpoint=settings.endpoint, seeds=settings.seeds(), timeout=settings.timeout,
         batch_size=settings.batch_size, calc_stats=settings.calc_stats,
     )
@@ -463,6 +482,8 @@ def _command_tune(args: argparse.Namespace) -> int:
         return _run_tune(save, job_settings, search_settings, run_dir)
     # 其它（以后新接的）模式：参数全部由模式自己声明，这里只按名字传值。
     values = {**spec.defaults(), **_arg_overrides(spec, args), **overrides}
+    if mode == mode_registry.ZERO and args.no_verify and "verify" not in overrides:
+        values["verify"] = False
     if mode == mode_registry.CYCLE:
         common = _job_settings(args, save)
         for name in ("seed", "battle_time", "samples", "timeout", "batch_size"):
@@ -475,7 +496,8 @@ def _command_tune(args: argparse.Namespace) -> int:
     for line in spec.plan(save, settings):
         print(line)
     print(f"运行目录 {run_dir}")
-    return _run_session(spec, save, settings, run_dir, note="不会导出任何结果")
+    note = "会保存停止时最高结果" if mode == mode_registry.ZERO else "不会导出任何结果"
+    return _run_session(spec, save, settings, run_dir, note=note)
 
 
 def _command_resume(args: argparse.Namespace) -> int:
@@ -500,14 +522,18 @@ def _command_resume(args: argparse.Namespace) -> int:
         return _run_tune(save, job_settings, search_settings, run_dir, resume_state=state)
     saved = dict(config.get("settings") or {})
     endpoint = saved.pop("endpoint", None)
+    if mode == mode_registry.ZERO:
+        saved.pop("to_max_attr", None)
     if mode == mode_registry.CYCLE:
         saved.setdefault("flat_layers", 0)
         saved.setdefault("polish_stalls", 0)
         saved.setdefault("review_seeds", 0)
     settings = spec.from_values(saved, save)
+    endpoint = getattr(args, "endpoint", None) or endpoint
     if endpoint:
-        settings = replace(settings, endpoint=getattr(args, "endpoint", None) or endpoint)
-    return _run_session(spec, save, settings, run_dir, resume_state=state, note="不会导出任何结果")
+        settings = replace(settings, endpoint=endpoint)
+    note = "会保存停止时最高结果" if mode == mode_registry.ZERO else "不会导出任何结果"
+    return _run_session(spec, save, settings, run_dir, resume_state=state, note=note)
 
 
 def _command_modes(args: argparse.Namespace) -> int:
@@ -639,9 +665,11 @@ def _add_ga(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--skill-type", type=int, help="语义技能类型（默认 0 = 按帧）")
     parser.add_argument("--sequence-type", type=int, help="语义序列类型（0 = 并发，1 = 队列）")
     parser.add_argument("--legacy-ub", action="store_true", help="基因池里加入旧版 UB 编码")
+    parser.add_argument("--consider-set", action="store_true", help="基因池里加入 SET UB 候选")
+    parser.add_argument("--consider-auto", action="store_true", help="基因池里加入 AUTO UB 候选")
     parser.add_argument("--no-own-skill", action="store_true", help="基因池里去掉自己的技能 UB")
     parser.add_argument("--other-skill", action="store_true", help="基因池里加入别人的技能 UB")
-    parser.add_argument("--delay", type=int, help="退避帧数的基因池上限（默认 3）")
+    parser.add_argument("--delay", type=int, help="UB 延迟候选帧数上限（0 关闭，默认 3）")
 
 
 def _parser() -> argparse.ArgumentParser:

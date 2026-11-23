@@ -4,7 +4,7 @@
 
     python tools/build_frozen.py              # 单文件：dist/PcrTimelineTester.exe
     python tools/build_frozen.py --onedir     
-    python tools/build_frozen.py --clean      # 先删 build/ 与 dist/
+    python tools/build_frozen.py --clean      # 兼容旧命令，构建本来就会先清理
 
 冻结版只打包图形界面；命令行入口（``PcrTimelineTester``）仍然用 pip 装。
 名字可以用环境变量 ``PFT_FROZEN_NAME`` 覆盖（CI 里图省事）。
@@ -66,11 +66,13 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def build(*, clean: bool, name: str, console: bool = False) -> int:
-    if clean:
-        for folder in (DIST, BUILD):
-            if folder.exists():
-                shutil.rmtree(folder)
+def build(*, clean: bool = True, name: str, console: bool = False) -> int:
+    # 每次都清理，避免旧的 PyInstaller 中间文件或旧产物被带入冻结包。
+    # 保留 clean 参数是为了兼容外部脚本调用，参数值不再改变构建行为。
+    del clean
+    for folder in (DIST, BUILD):
+        if folder.exists():
+            shutil.rmtree(folder)
     try:
         import PyInstaller  # noqa: F401
     except ImportError:
@@ -127,7 +129,7 @@ def _copy_icon_pack(name: str) -> Path | None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="构建 PcrTimelineTester 的冻结版")
-    parser.add_argument("--clean", action="store_true", help="先删 build/ 与 dist/")
+    parser.add_argument("--clean", action="store_true", help="兼容旧命令（每次构建都会先清理）")
     parser.add_argument("--console", action="store_true", help="保留控制台窗口（排查启动崩溃用）")
     parser.add_argument("--name", default=os.environ.get("PFT_FROZEN_NAME", "PcrTimelineTester"), help="产物名")
     args = parser.parse_args(argv)

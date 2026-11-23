@@ -56,6 +56,16 @@ def test_each_frame_is_only_battled_once() -> None:
     run(settings, 470, landscape(470), book, log=lambda _: None)
     requested = [frame for _, frames in calls for frame in frames]
     assert len(requested) == len(set(requested))
+    assert set(range(min(requested), max(requested) + 1)) - {470} <= set(requested)
+
+
+def test_fine_scan_finds_a_narrow_peak_after_a_damaged_frame() -> None:
+    settings = SearchSettings(step=5, max_offset=20, chunk=8)
+    damage = lambda frame: 1200.0 if frame == 493 else 1000.0 if frame == 480 else 900.0
+    result = run(settings, 480, 1000.0, make_book(damage, settings), log=lambda _: None)
+    assert result.peak_frame == 493
+    assert result.peak_metric == 1200.0
+    assert set(range(435, 526)) <= set(result.visited)
 
 
 def test_early_stop_when_nothing_is_acceptable() -> None:
@@ -78,7 +88,7 @@ def test_absolute_threshold_keeps_probing_but_never_picks_worse() -> None:
     book = make_book(landscape, settings)
     result = run(settings, 470, landscape(470), book, log=lambda _: None)
     assert result.peak_frame == 480
-    assert result.threshold_start == 450 and result.threshold_end == 490
+    assert result.threshold_start == 425 and result.threshold_end == 525
 
 
 def test_battle_cap_aborts_the_item() -> None:
@@ -170,7 +180,7 @@ def test_stops_going_down_once_the_target_ub_cannot_fire() -> None:
 
     # 不给 UB 信息时照旧往下试到底（窗口下界 400）
     _, control = make(-1)
-    assert min(control) == 400
+    assert min(control) == 355
 
 
 def test_never_picks_a_frame_where_the_ub_cannot_fire() -> None:

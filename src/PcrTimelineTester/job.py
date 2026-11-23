@@ -20,6 +20,7 @@ import time
 from typing import Callable
 
 from .client import DEFAULT_CALC_STATS, DEFAULT_ENDPOINT, BattleOutcome, SimulatorClient, result_name
+from .bootstrap import disable_client_modes, materialize_saved_modes
 from .effects import paired_alternates, proposals
 from .frames import FrameTarget, base_frame, build_targets, text
 from .savefile import FrameAxis, SaveFile
@@ -139,6 +140,7 @@ class TuneJob:
         self.current_metric = 0.0
         self.last_best_metric = 0.0
         self.final: BattleOutcome | None = None
+        self._highest = None
         self.written = 0
         self.skipped = 0
         self.failed = 0
@@ -202,16 +204,42 @@ class TuneJob:
         tag: str,
         ub: dict[int, "tuple[tuple[float, ...], ...]"] | None = None,
     ) -> list[float]:
-        outcomes = self.client.evaluate([self.table_with(target, frame) for frame in frames])
+        axes = [self.table_with(target, frame) for frame in frames]
+        outcomes = self.client.evaluate(axes)
+        for axis, outcome in zip(axes, outcomes, strict=True):
+            self._remember(axis, outcome)
         if ub is not None:
             for frame, outcome in zip(frames, outcomes):
                 ub[frame] = outcome.ub_frames
         return [outcome.metric for outcome in outcomes]
 
+    def _remember(self, axis, outcome):
+        from .recovery import RecoveryAxis
+        if self._highest is None or outcome.metric > self._highest.metric:
+            self._highest = RecoveryAxis(outcome.metric, tuple(map(tuple, axis)), outcome.damage, outcome.first_expected)
+
+    def recovery_axis(self):
+        from .recovery import RecoveryAxis
+        if self._resumed and self.baseline_metric and (self._highest is None or self.current_metric > self._highest.metric):
+            return RecoveryAxis(self.current_metric, self.frames_copy())
+        return self._highest
+
     # -------------------------------------------------------------------- run
 
     def run(self) -> dict:
         self._started = time.monotonic()
+        if materialize_saved_modes(
+            self.save, endpoint=self.settings.endpoint, battle_time=self.settings.battle_time,
+            seed=self.settings.seed, timeout=self.settings.timeout, log=self.log,
+            resume=self._resumed,
+        ):
+            self.frames = self.save.frames_copy()
+            self.targets = build_targets(
+                self.frames, self.save.unit_ids, names=self.save.names, boss_name=self.save.boss_name,
+                include_boss=self.settings.include_boss, items=self.settings.items,
+                max_items=self.settings.max_items,
+            )
+        disable_client_modes(self._client)
         self._establish_baseline()
         self.log(
             f"=== 共 {len(self.targets)} 项待测"
@@ -362,7 +390,7 @@ class TuneJob:
                 indices.append(index)
                 axes.append(axis)
                 index += 1
-            for i, outcome in zip(indices, self.client.evaluate(axes) if axes else (), strict=True):
+            for axis, i, outcome in zip(axes, indices, self.client.evaluate(axes) if axes else (), strict=True):
                 fired = True
                 for t, value in changes[i]:
                     if t.row >= len(outcome.ub_frames):
@@ -372,6 +400,8 @@ class TuneJob:
                     if base_frame(value) < self.frame_of(t):
                         misses[t.key] = 0 if hit else misses.get(t.key, 0) + 1
                         fired = fired and hit
+                if fired:
+                    self._remember(axis, outcome)
                 if fired and outcome.metric > metric:
                     best, metric = i, outcome.metric
             progress.update(next=index, best=best, metric=metric)
@@ -383,6 +413,7 @@ class TuneJob:
             return
         outcome = self.client.evaluate([self.frames_copy()])[0]
         self.baseline = outcome
+        self._remember(self.frames, outcome)
         self.baseline_metric = outcome.metric
         self.current_metric = outcome.metric
         self.last_best_metric = outcome.metric
@@ -396,7 +427,8 @@ class TuneJob:
     def _verify(self) -> None:
         if not self.settings.verify:
             return
-        outcome = self.client.evaluate([self.frames_copy()])[0]
+        evaluate_fresh = getattr(self.client, "evaluate_fresh", self.client.evaluate)
+        outcome = evaluate_fresh([self.frames_copy()])[0]
         self.final = outcome
         gained = outcome.metric - self.baseline_metric
         self.log(
@@ -583,6 +615,8 @@ class TuneJob:
             "failed": self.failed,
             "cancelled": self.cancelled,
             "battles": self._client.battles if self._client else 0,
+            "cache_hits": getattr(self._client, "cache_hits", 0) if self._client else 0,
+            "cache_misses": getattr(self._client, "cache_misses", 0) if self._client else 0,
             "elapsed_s": round(elapsed, 1),
             "result_workbook": None,
             "accepted": [
@@ -599,7 +633,9 @@ class TuneJob:
     # ------------------------------------------------------------------- state
 
     def state(self) -> dict:
+        from dataclasses import asdict
         return {
+            "highest_axis": asdict(self._highest) if self._highest else None,
             "excel": str(self.save.path),
             "settings": self.settings.to_dict(),
             "search": self.search_settings.to_dict(),
@@ -629,6 +665,9 @@ class TuneJob:
 
     def apply_state(self, data: dict) -> None:
         """Restore progress from a checkpoint (``resume``)."""
+        from .recovery import RecoveryAxis
+        if data.get("highest_axis"):
+            self._highest = RecoveryAxis(**data["highest_axis"])
         for item in data.get("accepted") or []:
             try:
                 row, index = int(item["row"]), int(item["index"])

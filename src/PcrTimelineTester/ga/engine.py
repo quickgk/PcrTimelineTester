@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from random import Random
 
 from .fingerprint import ActionProgressFingerprint, finite_number, fingerprints_close
@@ -96,6 +96,8 @@ class BattleSample:
     damage: int
     frames: int
     result: int
+    actual_damage: int | None = None
+    expected_damage: float | None = None
 
     def __post_init__(self) -> None:
         if type(self.seed) is not int:
@@ -118,6 +120,8 @@ class Evaluation:
     ub_counts: tuple[int, ...]
     fingerprint: ActionProgressFingerprint | None = None
     samples: tuple[BattleSample, ...] = ()
+    actual_damage: int | None = None
+    expected_damage: float | None = None
 
     def __post_init__(self) -> None:
         integer(self.damage, "伤害")
@@ -157,11 +161,9 @@ class Evaluation:
             "result": self.result,
             "ub_counts": list(self.ub_counts),
             "fingerprint": None if self.fingerprint is None else self.fingerprint.to_dict(),
-            "samples": [
-                {"seed": sample.seed, "damage": sample.damage,
-                 "frames": sample.frames, "result": sample.result}
-                for sample in self.samples
-            ],
+            "samples": [asdict(sample) for sample in self.samples],
+            "actual_damage": self.actual_damage,
+            "expected_damage": self.expected_damage,
         }
 
     @classmethod
@@ -172,6 +174,7 @@ class Evaluation:
             ub_counts=tuple(data["ub_counts"]),
             fingerprint=None if payload is None else ActionProgressFingerprint.from_dict(payload),
             samples=tuple(BattleSample(**sample) for sample in data.get("samples", ())),
+            actual_damage=data.get("actual_damage"), expected_damage=data.get("expected_damage"),
         )
 
 
@@ -267,6 +270,7 @@ def optimize(
     fixed_lengths: bool = False,
     resume: GenerationState | None = None,
     on_checkpoint: CheckpointCallback | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> GenerationState:
     """评估第 0 代，然后进化到 ``config.generations`` 代（含）。"""
     initial, prefix, pools = map(genome_from_rows, (initial, prefix, pools))
@@ -431,5 +435,10 @@ def optimize(
             break
         if on_checkpoint is not None:
             on_checkpoint(state)
+        if should_stop is not None and should_stop():
+            state = replace(state, stopped_early=True)
+            if on_checkpoint is not None:
+                on_checkpoint(state)
+            break
     assert state is not None
     return state

@@ -61,6 +61,34 @@ def test_search_pools_include_seed_delay_and_legacy() -> None:
     assert 10900 in legacy[0] or 11000 in legacy[0]
 
 
+def test_zero_delay_disables_delay_genes() -> None:
+    pools = search_pools(
+        EMPTY_GENOME, EMPTY_GENOME, legacy_ub=False, own_skill=False,
+        other_skill=False, delay=0,
+    )
+    assert all(not {1, 2, 3}.intersection(lane) for lane in pools)
+    assert GaSettings(delay=0).delay == 0
+
+
+def test_search_pools_include_set_and_auto_candidates_independently() -> None:
+    pools = search_pools(
+        EMPTY_GENOME, EMPTY_GENOME, legacy_ub=False, own_skill=False,
+        other_skill=False, delay=3, consider_set=True,
+    )
+    assert 11100 in pools[0]
+    assert 10100 not in pools[0]
+    assert 10100 in pools[1]
+    assert 10900 not in pools[0]
+
+    auto = search_pools(
+        EMPTY_GENOME, EMPTY_GENOME, legacy_ub=False, own_skill=False,
+        other_skill=False, delay=3, consider_auto=True,
+    )
+    assert 10900 in auto[0]
+    assert 11900 in auto[1]
+    assert 11100 not in auto[0]
+
+
 def test_full_genome_reassembles_prefix() -> None:
     prefix = ((9,), (8,), (7,), (6,), (5,))
     genome = ((1, 2), (3,), (), (), (4,))
@@ -281,13 +309,59 @@ def test_evaluator_request_contract(monkeypatch) -> None:
     assert evaluator.battles == 2
 
 
+def test_initial_axis_keeps_supplied_semantics_without_round_trip(monkeypatch) -> None:
+    bodies: list[list[dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        bodies.append(body)
+        reply = _battle_reply(body[0])
+        reply["Stats"]["UBTime"] = [[100], [200], [300], [400], [500]]
+        return httpx.Response(200, json=[reply])
+
+    evaluator = _evaluator(monkeypatch, handler)
+    lanes = ((1,), (2,), (3,), (4,), (5,))
+    axis = evaluator.initial_axis(frames=[[470], [480], [490], [500], [510]], lanes=lanes)
+
+    assert axis.lanes == lanes
+    assert axis.frames == [[100.0], [200.0], [300.0], [400.0], [500.0]]
+    assert [body[0]["CalcStats"] for body in bodies] == [2]
+
+
+def test_semantic_replay_can_preserve_saved_auto_set_modes(monkeypatch) -> None:
+    bodies: list[list[dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        bodies.append(body)
+        replies = []
+        for item in body:
+            reply = _battle_reply(item)
+            reply["Stats"]["UBTime"] = [[10], [20], [30], [40], [50]]
+            replies.append(reply)
+        return httpx.Response(200, json=replies)
+
+    evaluator = _evaluator(monkeypatch, handler)
+    lanes = ((1,), (2,), (3,), (4,), (5,))
+    _, frames = evaluator.replay(lanes, auto=True, set_mode=True)
+
+    request = bodies[0][0]
+    assert request["IsSemanMode"] is True
+    assert request["IsAutoMode"] is True
+    assert request["IsSetMode"] is True
+    assert request["SemanUBExecTimeList"] == [[1], [2], [3], [4], [5]]
+    assert request["UBExecTimeList"] == []
+    assert frames == [[10.0], [20.0], [30.0], [40.0], [50.0]]
+
+
 def test_evaluator_sequence_and_multiseed(monkeypatch) -> None:
     bodies: list[list[dict]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode())
         bodies.append(body)
-        return httpx.Response(200, json=[_battle_reply(item) for item in body])
+        return httpx.Response(200, json=[dict(_battle_reply(item), OnceResult={
+            "exceptDamage": 40000 + item["Settings"]["RandomSeed"]}) for item in body])
 
     evaluator = _evaluator(
         monkeypatch, handler, profile=SemanticConversionProfile(sequence_type=SemanSequenceType.SEQUENCE),
@@ -299,8 +373,45 @@ def test_evaluator_sequence_and_multiseed(monkeypatch) -> None:
     assert bodies[0][0]["SemanUBSequenceData"] == [0, 1]
     assert bodies[0][0]["Settings"]["RandomSeed"] == 666
     assert bodies[0][1]["Settings"]["RandomSeed"] == 777
-    assert results[0].damage == 100 + 1 + 2
-    assert results[0].samples
+    first = results[0]
+    assert first.damage == first.expected_damage == 40666
+    assert first.actual_damage == 103
+    assert first.mean_damage == (40666 + 40777) / 2
+    assert [s.expected_damage for s in first.samples] == [40666, 40777]
+    assert Evaluation.from_dict(first.to_dict()) == first
+
+
+def test_interrupted_semantic_modes_keep_only_complete_seed_groups(tmp_path, monkeypatch):
+    from PcrTimelineTester.anneal import AnnealSettings
+    from PcrTimelineTester.session import AnnealSession
+
+    source = make_save(tmp_path, [[470], [500], [600], [700], [800]])
+    genomes = [((value,), (), (), (), ()) for value in (3, 2, 9)]
+    for session_type, settings in ((GaSession, GaSettings(samples=2)), (AnnealSession, AnnealSettings(samples=2))):
+        calls = []
+        def handler(request):
+            item, = json.loads(request.content)
+            gene = item["SemanUBExecTimeList"][0][0]
+            seed = item["Settings"]["RandomSeed"]
+            calls.append((gene, seed))
+            if (gene, seed) == (9, 667):
+                raise httpx.ConnectError("模拟中断")
+            reply = _battle_reply(item)
+            reply["Stats"]["UBTime"] = [[gene * 100], [], [], [], []]
+            reply["OnceResult"] = {"exceptDamage": gene * (20000 if seed == 666 else 40000)}
+            return httpx.Response(200, json=[reply])
+
+        with _evaluator(monkeypatch, handler, seeds=(666, 667), batch_size=1, roles=(0,)) as evaluator:
+            session = session_type(source, settings, tmp_path / session_type.__name__, evaluator=evaluator)
+            session.job.run = lambda: evaluator.evaluate(genomes)
+            with pytest.raises(TuneError, match="异常时最高结果"):
+                session.run()
+            assert calls == [(value, seed) for value in (3, 2, 9) for seed in (666, 667)]
+            result = read_save(session.workbook)
+            assert result.semantic == [[3], [], [], [], []] and result.sequence == (0,)
+            assert result.frames == [[300], [], [], [], []]
+            assert result.raw["totalDamage"] == 103 and result.raw["exceptDamage"] == 6
+            assert session.summary["candidate_metric"] == 90000
 
 
 def test_evaluator_convert_and_lanes_to_frames(monkeypatch) -> None:
@@ -387,6 +498,7 @@ class FakeEvaluator:
         )
 
     def convert(self, frames):
+        self.calls.append(("convert", tuple(tuple(row) for row in frames)))
         return ConvertedAxis(tuple((index + 1,) for index in range(ROLE_COUNT)), None)
 
     def lanes_to_frames(self, lanes, roles=None, *, profile=None):
@@ -424,7 +536,23 @@ def test_ga_job_runs_and_keeps_the_best(tmp_path) -> None:
     export = summary["export"]
     assert len(export["lanes"]) == ROLE_COUNT
     assert export["frames"] == [[0.0], [10.0], [20.0], [30.0], [40.0]]
+    assert save.group["useSemanMode"] is True
+    assert save.semantic == [[1], [2], [3], [4], [5]]
     assert job.state is not None and job.state.generation == 3
+
+
+def test_ga_job_converts_a_frame_axis_in_bootstrap(tmp_path) -> None:
+    frames = [[470, 500], [480], [490], [500], [510]]
+    save = make_save(tmp_path, frames)
+    evaluator = FakeEvaluator()
+    job = GaJob(save, _ga_settings(), log=lambda _message: None, evaluator=evaluator)
+
+    prepared = job._prepare()
+
+    assert prepared.seed_lanes == ((1,), (2,), (3,), (4,), (5,))
+    assert evaluator.calls[0] == ("convert", tuple(tuple(row) for row in frames))
+    assert save.semantic == [[1], [2], [3], [4], [5]]
+    assert save.group["useSemanMode"] is True
 
 
 def test_ga_job_cancel_writes_no_export(tmp_path) -> None:
@@ -645,8 +773,8 @@ def test_job_starts_from_the_frame_axis_when_the_saved_semantic_data_is_stale(tm
     job.run()
 
     assert job.semantic_usable is False
-    # 起点用的是帧轴（lanes 传空），不是轴里那五条对不上的语义基因
-    assert evaluator.calls[0] == ("initial_axis", EMPTY_GENOME)
+    # 起点由共用 bootstrap 从帧轴重新推出，不使用不匹配的语义基因。
+    assert evaluator.calls[0] == ("convert", tuple(tuple(row) for row in frames))
     assert any("起点改成用帧轴重新推出" in line for line in log)
 
 

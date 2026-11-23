@@ -14,12 +14,12 @@ import threading
 import time
 
 from ..client import TuneError
+from ..bootstrap import disable_client_modes, materialize_saved_modes, prepare_semantic_axis
 from ..savefile import SaveFile, write_tuned_save  # noqa: F401  (re-export 便于 session 使用)
 from .engine import Candidate, Evaluation, GenerationState, optimize
 from .evaluator import GaEvaluator
 from .fingerprint import sample_frames
 from .semantics import (
-    EMPTY_GENOME,
     ROLE_COUNT,
     Genome,
     SemanSequenceType,
@@ -96,6 +96,7 @@ class GaJob:
         self._resumed = False
         self.profile_detected = False
         self.expected_damage = True
+        self.semantic_frames: list[list[float]] | None = None
         # 轴自带的语义数据能不能原样还原成自己的帧轴（False 时起点改用帧轴推）
         self.semantic_usable = False
         self.frame_reference: int | None = None
@@ -145,21 +146,34 @@ class GaJob:
         if self._evaluator is not None:
             self._evaluator.close()
 
+    def recovery_axis(self):
+        return self.semantic_recovery(self.prepared, self.baseline, self.state.best if self.state else None)
+
+    def semantic_recovery(self, prepared, baseline, best):
+        from ..recovery import RecoveryAxis, highest
+        axes = [getattr(self._evaluator, "highest_axis", None), getattr(self, "_prior_axis", None)]
+        if prepared:
+            if baseline:
+                e = baseline
+                axes.append(RecoveryAxis(e.mean_damage, prepared.frames, e.actual_damage, e.expected_damage,
+                                         prepared.seed_lanes, prepared.roles))
+            if best:
+                lanes = tuple(p + lane for p, lane in zip(prepared.prefix, best.genome, strict=True))
+                e = best.evaluation
+                axes.append(RecoveryAxis(e.mean_damage, [], e.actual_damage, e.expected_damage, lanes, prepared.roles))
+        return highest(*axes)
+
     # ------------------------------------------------------------------ 准备
     def _prepare(self) -> GaPrepared:
         settings = self._resolved_settings()
-        # 轴里自带的语义数据如果连自己那套帧轴都还原不出来（多半是导出时保存的
-        # SemanUBExecTimeData 和 UBExecTimeData 不是同一次状态），就别拿它当起点：
-        # 改用帧轴 + 自动语义老师推出起点，起点伤害才能和帧轴一致。
-        # （没有帧轴可用时当然还是得用轴里的语义数据。）
-        usable = self.semantic_usable or not self.save.has_frames
-        lanes = tuple(tuple(lane) for lane in self.save.semantic) if usable else EMPTY_GENOME
-        if self.save.semantic and not usable:
-            self.log("提示：这条轴自带的语义数据和它的帧轴对不上，起点改成用帧轴重新推出（自动语义老师）")
-        axis = self.evaluator.initial_axis(
-            frames=self.save.frames, lanes=lanes, roles=self.save.sequence,
+        seed_lanes, roles, frames = prepare_semantic_axis(
+            self.save,
+            self.evaluator,
+            semantic_usable=self.semantic_usable,
+            profile=settings.conversion_profile,
+            semantic_frames=self.semantic_frames,
+            log=self.log,
         )
-        seed_lanes = tuple(tuple(lane) for lane in axis.lanes)
         fixed = settings.fixed_ub_counts
         if any(count > len(lane) for count, lane in zip(fixed, seed_lanes, strict=True)):
             raise ValueError("固定UB数超过了这条轴每行的 UB 个数")
@@ -172,10 +186,12 @@ class GaJob:
             own_skill=settings.own_skill,
             other_skill=settings.other_skill,
             delay=settings.delay,
+            consider_set=settings.consider_set,
+            consider_auto=settings.consider_auto,
         )
         if initial and any(len(lane) > settings.max_lane_length for lane in initial):
             raise ValueError("这条轴的 UB 数量超过了 max_lane_length，请调大后再跑")
-        prepared = GaPrepared(seed_lanes, axis.sequence, prefix, initial, pools, axis.frames)
+        prepared = GaPrepared(seed_lanes, roles, prefix, initial, pools, frames)
         # 序列模式要把角色序列一路带到每条请求里，评估器自己不知道轴的起点。
         try:
             self.evaluator.roles = prepared.roles
@@ -223,6 +239,8 @@ class GaJob:
         （比如序列类型选了「同时调角色序列」但轴里没有序列）时还原出的帧会完全不同，
         伤害也就跟着塌了——所以这里先对上再跑。
         """
+        self.semantic_frames = None
+        self.semantic_usable = False
         if not self.save.has_semantic or not self.save.has_frames or not self.save.semantic:
             return None
         lanes = tuple(tuple(lane) for lane in self.save.semantic)
@@ -245,13 +263,10 @@ class GaJob:
                 continue
             if self._frames_match(frames, self.save.frames):
                 self.semantic_usable = True
+                self.semantic_frames = [list(row) for row in frames]
                 if index == 0:
                     return None  # 当前口径就能对上，什么都不用改
                 return profile
-        self.log(
-            "警告：这条轴的语义基因用任何口径都还原不回原来的帧轴，"
-            "起点的伤害可能和帧轴对不上（下面会再核对一次）"
-        )
         return None
 
     @staticmethod
@@ -305,6 +320,12 @@ class GaJob:
     # ------------------------------------------------------------------ 主流程
     def run(self) -> dict:
         started = time.perf_counter()
+        materialize_saved_modes(
+            self.save, endpoint=self.settings.endpoint, battle_time=self.settings.battle_time,
+            seed=self.settings.seed, timeout=self.settings.timeout, log=self.log,
+            resume=self._resumed, require_frames=False,
+        )
+        disable_client_modes(self._evaluator)
         if self.prepared is None:
             self.log("准备语义起点：把现有轴转换成语义 UB …")
             self.prepared = self._prepare()
@@ -456,7 +477,10 @@ class GaJob:
         }
 
     def state_dict(self) -> dict:
+        from dataclasses import asdict
+        axis = self.recovery_axis()
         return {
+            "highest_axis": asdict(axis) if axis else None,
             "mode": "ga",
             "expected_damage": self.expected_damage,
             "profile": self.settings.conversion_profile.to_dict(),
@@ -470,6 +494,9 @@ class GaJob:
     def apply_state(self, data: dict | None) -> None:
         if not data:
             return
+        from ..recovery import RecoveryAxis
+        if data.get("highest_axis"):
+            self._prior_axis = RecoveryAxis(**data["highest_axis"])
         # 旧任务按实战伤害排名，续跑时新旧候选必须使用同一口径。
         self.expected_damage = bool(data.get("expected_damage", False))
         prepared = data.get("prepared")

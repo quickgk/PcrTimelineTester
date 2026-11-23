@@ -131,3 +131,123 @@ def test_missing_stats_retries_once_with_full_calc_stats() -> None:
     assert outcome.metric == 900.0
     assert client.calc_stats == FULL_CALC_STATS
     assert seen == [DEFAULT_CALC_STATS, FULL_CALC_STATS]
+
+
+def test_exact_duplicate_requests_reuse_full_responses_in_memory() -> None:
+    calls = []
+
+    def fake_post(requests: list[dict]) -> list[dict]:
+        calls.append(requests)
+        return [
+            {
+                "Success": True,
+                "CurrentSeed": request["Settings"]["RandomSeed"],
+                "Stats": {"TotalDamage": 1200, "UBTime": [[470]]},
+                "BattleFrames": 5400,
+                "Result": 0,
+            }
+            for request in requests
+        ]
+
+    client = SimulatorClient(context=context(), seeds=(666,))
+    client._post = fake_post  # type: ignore[method-assign]
+    try:
+        results = client.evaluate([[[470.0]], [[470.0]]])
+        assert [result.metric for result in results] == [1200, 1200]
+        assert len(calls) == 1 and len(calls[0]) == 1
+        assert client.cache_hits == 1
+        assert client.cache_misses == 1
+        assert client.evaluate([[[470.0]]])[0].metric == 1200
+        assert len(calls) == 1
+        assert client.cache_hits == 2
+    finally:
+        client.close()
+
+def test_fresh_replay_bypasses_memory_cache_and_keeps_cached_result() -> None:
+    client = SimulatorClient(context=context(), seeds=(666,))
+    value = {"damage": 1200}
+
+    def fake_post(requests: list[dict]) -> list[dict]:
+        return [
+            {
+                "Success": True,
+                "CurrentSeed": request["Settings"]["RandomSeed"],
+                "Stats": {"TotalDamage": value["damage"], "UBTime": [[470]]},
+                "BattleFrames": 5400,
+                "Result": 0,
+            }
+            for request in requests
+        ]
+
+    client._post = fake_post  # type: ignore[method-assign]
+    try:
+        assert client.evaluate([[[470.0]]])[0].metric == 1200
+        value["damage"] = 1300
+        assert client.evaluate_fresh([[[470.0]]])[0].metric == 1300
+        value["damage"] = 1400
+        assert client.evaluate([[[470.0]]])[0].metric == 1200
+    finally:
+        client.close()
+
+
+def test_memory_cache_key_includes_battle_context() -> None:
+    client = SimulatorClient(context=context(), seeds=(666,))
+    calls = []
+    client._post = lambda requests: calls.extend(requests) or [
+        {
+            "Success": True,
+            "CurrentSeed": request["Settings"]["RandomSeed"],
+            "Stats": {"TotalDamage": request["BattleTime"] * 10, "UBTime": [[470]]},
+            "BattleFrames": 5400,
+            "Result": 0,
+        }
+        for request in requests
+    ]  # type: ignore[method-assign]
+    try:
+        assert client.evaluate([[[470.0]]])[0].metric == 300
+        client.context["BattleTime"] = 31
+        assert client.evaluate([[[470.0]]])[0].metric == 310
+        assert client.cache_misses == 2
+    finally:
+        client.close()
+
+
+def test_pending_battle_count_covers_the_full_http_batch() -> None:
+    client = SimulatorClient(context=context(), seeds=(666,), batch_size=4)
+    observed_pending = []
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return [{}, {}]
+
+    def post(_endpoint, *, json):
+        observed_pending.append(client.pending_battles)
+        return Response()
+
+    client.http.post = post  # type: ignore[method-assign]
+    try:
+        assert client._post([{}, {}]) == [{}, {}]
+        assert observed_pending == [2]
+        assert client.pending_battles == 0
+        assert client.battles == 2
+        assert client.submitted_battles == 2
+    finally:
+        client.close()
+
+
+def test_pending_battle_count_returns_to_zero_after_request_failure() -> None:
+    import httpx
+
+    client = SimulatorClient(context=context(), seeds=(666,))
+    client.http.post = lambda *_args, **_kwargs: (_ for _ in ()).throw(httpx.ConnectError("offline"))  # type: ignore[method-assign]
+    try:
+        with pytest.raises(TuneError, match="接口请求失败"):
+            client._post([{}])
+        assert client.pending_battles == 0
+        assert client.battles == 0
+        assert client.submitted_battles == 1
+    finally:
+        client.close()

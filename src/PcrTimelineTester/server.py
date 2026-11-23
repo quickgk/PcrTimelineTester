@@ -10,6 +10,7 @@ never killed -- we only stop what we started ourselves.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 import os
 from pathlib import Path
 import socket
@@ -53,6 +54,91 @@ def port_open(port: int, host: str = HOST, timeout: float = 0.5) -> bool:
 
 def endpoint_for(port: int, host: str = HOST) -> str:
     return f"http://{host}:{int(port)}/simulate"
+
+
+def archive_paths(executable: str | Path) -> tuple[Path, Path]:
+    """Return (server archive, GUI archive) for a standard PCRCalculator install."""
+    server_dir = Path(executable).parent
+    return server_dir / "存档.json", server_dir.parent / "存档.json"
+
+
+def compare_archives(server_archive: str | Path, gui_archive: str | Path) -> tuple[bool, str]:
+    """Compare only fields present in the server archive."""
+    server_path, gui_path = Path(server_archive), Path(gui_archive)
+    try:
+        server_data = json.loads(server_path.read_text(encoding="utf-8-sig"))
+        gui_data = json.loads(gui_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return False, f"无法检测存档版本：{exc}"
+    if not isinstance(server_data, dict) or not isinstance(gui_data, dict):
+        return False, "无法检测存档版本：存档内容不是 JSON 对象"
+    differences = _archive_differences(server_data, gui_data)
+    if not differences:
+        return True, "server 存档与外部 GUI 存档一致"
+    return True, "存档值不同：" + "、".join(sorted(differences))
+
+
+def _archive_differences(server_value: dict, gui_value: dict, prefix: str = "") -> list[str]:
+    differences = []
+    for key, server_item in server_value.items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if key not in gui_value:
+            differences.append(path)
+            continue
+        gui_item = gui_value[key]
+        embedded_server = _embedded_json_object(server_item)
+        embedded_gui = _embedded_json_object(gui_item)
+        if embedded_server is not None and embedded_gui is not None:
+            differences.extend(_archive_differences(embedded_server, embedded_gui, path))
+            continue
+        if isinstance(server_item, dict) and isinstance(gui_item, dict):
+            differences.extend(_archive_differences(server_item, gui_item, path))
+        elif server_item != gui_item:
+            differences.append(path)
+    return differences
+
+
+def _embedded_json_object(value: object) -> dict | None:
+    """Decode a serialized JSON object stored as a string in the outer archive."""
+    if not isinstance(value, str):
+        return None
+    try:
+        decoded = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def update_server_archive(server_archive: str | Path, gui_archive: str | Path) -> None:
+    """Update fields already present in the server archive, preserving other data."""
+    server_path, gui_path = Path(server_archive), Path(gui_archive)
+    server_data = json.loads(server_path.read_text(encoding="utf-8-sig"))
+    gui_data = json.loads(gui_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(server_data, dict) or not isinstance(gui_data, dict):
+        raise ValueError("外部 GUI 存档内容不是 JSON 对象")
+    data = _merge_existing_archive_fields(server_data, gui_data)
+    temporary = server_path.with_name(server_path.name + ".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(server_path)
+
+
+def _merge_existing_archive_fields(server_value: dict, gui_value: dict) -> dict:
+    merged = dict(server_value)
+    for key, server_item in server_value.items():
+        if key not in gui_value:
+            continue
+        gui_item = gui_value[key]
+        embedded_server = _embedded_json_object(server_item)
+        embedded_gui = _embedded_json_object(gui_item)
+        if embedded_server is not None and embedded_gui is not None:
+            nested = _merge_existing_archive_fields(embedded_server, embedded_gui)
+            merged[key] = json.dumps(nested, ensure_ascii=False, separators=(",", ":"))
+            continue
+        if isinstance(server_item, dict) and isinstance(gui_item, dict):
+            merged[key] = _merge_existing_archive_fields(server_item, gui_item)
+        else:
+            merged[key] = gui_item
+    return merged
 
 
 def _console_flags() -> int:

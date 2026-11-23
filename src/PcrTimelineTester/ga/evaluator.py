@@ -12,7 +12,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import math
 from typing import Sequence
 
 import httpx
@@ -85,6 +86,7 @@ class GaEvaluator:
         self.client = httpx.Client(timeout=self.timeout)
         self.battles = 0
         self.expected_damage = True
+        self.highest_axis = None
 
     # ------------------------------------------------------------------ 生命周期
     def close(self) -> None:
@@ -129,7 +131,7 @@ class GaEvaluator:
             "IsAutoMode": auto,
             "IsSetMode": set_mode,
             "IsSemanMode": semantic,
-            "NeedOnceResult": self.expected_damage and calc_stats == FAST_BASE,
+            "NeedOnceResult": calc_stats == FAST_BASE,
         }
         if capture and self.capture_frames:
             request["ActionProgressFrames"] = list(self.capture_frames)
@@ -181,21 +183,22 @@ class GaEvaluator:
         counts = response.get("SemanUBNum")
         if not isinstance(counts, list):
             raise TuneError("接口回包缺少 SemanUBNum 数组")
+        actual, expected = self._damages(response, stats)
         return Evaluation(
-            damage=self._damage(response, stats),
+            damage=round(expected) if self.expected_damage and expected is not None else actual,
             frames=int(response.get("BattleFrames") or 0),
             result=int(response.get("Result") or 0),
             ub_counts=tuple(int(count) for count in counts),
             fingerprint=fingerprint,
+            actual_damage=actual, expected_damage=expected,
         )
 
-    def _damage(self, response: dict, stats: dict) -> int:
-        damage = _expected_damage(response) if self.expected_damage else None
-        if damage is None:
-            damage = stats.get("TotalDamage")
-        if isinstance(damage, bool) or not isinstance(damage, (int, float)):
-            raise TuneError("接口回包里没有可用的伤害")
-        return int(round(damage))
+    @staticmethod
+    def _damages(response: dict, stats: dict) -> tuple[int, float | None]:
+        actual = stats.get("TotalDamage")
+        if isinstance(actual, bool) or not isinstance(actual, (int, float)) or not math.isfinite(actual):
+            raise TuneError("接口回包里没有可用的实战伤害 Stats.TotalDamage")
+        return round(actual), _expected_damage(response)
 
     def _aggregate(self, responses: list[dict], *, capture: bool = False) -> Evaluation:
         first = self._evaluation(responses[0], capture=capture)
@@ -203,29 +206,33 @@ class GaEvaluator:
             return first
         evaluations = [first] + [self._evaluation(response) for response in responses[1:]]
         samples = tuple(
-            BattleSample(seed, item.damage, item.frames, item.result)
+            BattleSample(seed, item.damage, item.frames, item.result, item.actual_damage, item.expected_damage)
             for seed, item in zip(self.seeds, evaluations, strict=True)
         )
-        return Evaluation(
-            first.damage, first.frames, first.result, first.ub_counts, first.fingerprint, samples,
-        )
+        return replace(first, samples=samples)
 
     # ------------------------------------------------------------------ 对外接口
     def evaluate(self, genomes: Sequence[Genome]) -> list[Evaluation]:
-        requests = [
-            self.request_for(
-                calc_stats=FAST_BASE, lanes=genome, semantic=True, roles=self.roles,
-                capture=index == 0 and position == 0, seed=seed,
-            )
-            for position, genome in enumerate(genomes)
-            for index, seed in enumerate(self.seeds)
-        ]
-        responses = self._send(requests)
+        from ..recovery import RecoveryAxis
+
         count = len(self.seeds)
-        return [
-            self._aggregate(responses[start:start + count], capture=bool(self.capture_frames))
-            for start in range(0, len(responses), count)
-        ]
+        width = max(1, self.batch_size // count)
+        results = []
+        for start in range(0, len(genomes), width):
+            batch = genomes[start:start + width]
+            responses = self._send([
+                self.request_for(calc_stats=FAST_BASE, lanes=genome, semantic=True, roles=self.roles,
+                                 capture=start + position == 0 and index == 0, seed=seed)
+                for position, genome in enumerate(batch) for index, seed in enumerate(self.seeds)
+            ])
+            for index, genome in enumerate(batch):
+                block = responses[index * count:(index + 1) * count]
+                item = self._aggregate(block, capture=bool(self.capture_frames))
+                results.append(item)
+                if self.highest_axis is None or item.mean_damage > self.highest_axis.metric:
+                    self.highest_axis = RecoveryAxis(item.mean_damage, block[0]["Stats"].get("UBTime") or [],
+                                                     item.actual_damage, item.expected_damage, genome, self.roles)
+        return results
 
     def convert(self, frames: Sequence[Sequence[float]]) -> ConvertedAxis:
         """帧轴 → 语义轴。
@@ -296,30 +303,59 @@ class GaEvaluator:
         damages: list[int] = []
         for response in responses:
             stats = _object(response.get("Stats"), "Stats")
-            damages.append(self._damage(response, stats))
+            actual, expected = self._damages(response, stats)
+            damages.append(round(expected) if self.expected_damage and expected is not None else actual)
         return int(round(sum(damages) / len(damages)))
 
     def initial_axis(self, *, frames: Sequence[Sequence[float]] = (), lanes: Genome = EMPTY_GENOME,
                      roles: tuple[int, ...] | None = None) -> ConvertedAxis:
-        """现有轴的语义起点：语义轴先还原再转换（与原实现一致），帧轴直接转换。"""
+        """Keep a supplied semantic axis intact, or convert an existing frame axis."""
         if any(lanes):
             converted_frames = self.lanes_to_frames(lanes, roles)
-            converted = self.convert(converted_frames)
-            return ConvertedAxis(converted.lanes, converted.sequence, converted_frames)
+            return ConvertedAxis(lanes, roles, converted_frames)
         if not frames:
             raise ValueError("这条轴既没有帧数据也没有语义数据")
         converted = self.convert(frames)
         return ConvertedAxis(converted.lanes, converted.sequence, [list(row) for row in frames])
 
-    def replay(self, lanes: Genome, roles: tuple[int, ...] | None = None) -> tuple[Evaluation, list[list[float]]]:
+    def replay(
+        self,
+        lanes: Genome,
+        roles: tuple[int, ...] | None = None,
+        *,
+        auto: bool = False,
+        set_mode: bool = False,
+    ) -> tuple[Evaluation, list[list[float]]]:
+        evaluation, frames, _ = self.replay_with_details(
+            lanes, roles, auto=auto, set_mode=set_mode,
+        )
+        return evaluation, frames
+
+    def replay_with_details(
+        self,
+        lanes: Genome,
+        roles: tuple[int, ...] | None = None,
+        *,
+        auto: bool = False,
+        set_mode: bool = False,
+        calc_stats: int = FAST_BASE,
+    ) -> tuple[Evaluation, list[list[float]], dict]:
+        """Replay a semantic axis and retain the first seed's complete response."""
         roles = self.roles if roles is None else roles
-        responses = self._send([
-            self.request_for(calc_stats=FAST_BASE, lanes=lanes, roles=roles, semantic=True, seed=seed)
-            for seed in self.seeds
-        ])
-        # FAST_BASE 已包含 UB_TIME。老算器缺少此字段时单独取一次。
+        requests = []
+        for seed in self.seeds:
+            request = self.request_for(
+                calc_stats=calc_stats, lanes=lanes, roles=roles, semantic=True,
+                auto=auto, set_mode=set_mode, seed=seed,
+            )
+            request["NeedOnceResult"] = True
+            requests.append(request)
+        responses = self._send(requests)
+        # 当前统计位包含 UBTime。老算器缺少此字段时单独取一次。
         evaluation = self._aggregate(responses)
         rows = responses[0]["Stats"].get("UBTime")
         if self.seeds[0] == self.battle_seed and isinstance(rows, list) and rows:
-            return evaluation, [list(map(float, row)) for row in rows]
-        return evaluation, self.lanes_to_frames(lanes, roles)
+            frames = [list(map(float, row)) for row in rows]
+        else:
+            frames = self.lanes_to_frames(lanes, roles)
+        return evaluation, frames, responses[0]

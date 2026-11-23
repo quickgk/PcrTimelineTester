@@ -10,7 +10,7 @@ def effect_frames(stats: dict, units: list[int]) -> list[set[int]]:
     by_unit = {unit: set() for unit in units}
     boss_changes = set()
     for key, owners, times in (
-        ("HitTraceEvents", ("SourceUnitId",), ("Frame",)),
+        ("HitTraceEvents", ("SourceUnitId", "TargetUnitId"), ("Frame",)),
         ("TpChangeEvents", ("TargetUnitId", "SourceUnitId"), ("Frame",)),
         ("BuffDebuffEvents", ("SourceUnitId", "TargetUnitId"), ("StartFrame", "EndFrame")),
         ("BossDefEvents", (), ("Frame",)),

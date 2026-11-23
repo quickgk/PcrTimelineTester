@@ -97,7 +97,7 @@ class SearchSettings:
     peak_tolerance: float = 0.5
     memoize: bool = True
     max_battles: int = 0          # 0 = 不限制场次
-    chunk: int = 8
+    chunk: int = 16
 
     def __post_init__(self) -> None:
         if self.step <= 0:
@@ -335,7 +335,7 @@ def run(
             if tag == "fillL" and any(_fired(book.ub_of, ub_row, ub_index, f) is False
                                       for f in ordered[:settings.step]):
                 size = 1
-        downward = ub_row >= 0 and tag in ("down", "downouter", "fillL")
+        downward = ub_row >= 0 and tag in ("down", "downouter", "fillL", "sweepDown")
         misses = 0
         limit = min(UB_MISS_LIMIT, settings.outer_probes)
         start = 0
@@ -352,6 +352,10 @@ def run(
                 if downward:
                     misses = misses + 1 if _fired(book.ub_of, ub_row, ub_index, frame) is False else 0
                     if misses > limit:
+                        if tag == "sweepDown":
+                            actual = _actual_ub(book.ub_of, ub_row, ub_index, frame)
+                            where = f"实际 UB 在 {fmt(actual)}" if actual is not None else "目标 UB 未实放"
+                            log(f"向下逐帧扫描在 {frame} 帧停止（{where}，连续未实放超过 {limit} 次）")
                         return
 
     try:
@@ -443,7 +447,6 @@ def _probe(
         return False
 
     stop_down = False
-    blocked_frame = None
     while safety < 400:
         safety += 1
         if cancelled():
@@ -453,7 +456,6 @@ def _probe(
             if metric > peak_metric:
                 peak_metric, peak_frame = metric, frame
             if cannot_fire(frame):
-                blocked_frame = frame
                 stop_down = True
                 break
             if not settings.acceptable(baseline_metric, metric):
@@ -477,30 +479,24 @@ def _probe(
                 log(f"⑤ 外探发现更高值：{frame}→{fmt(metric)}，换峰值回到④")
                 break
             if cannot_fire(frame):
-                blocked_frame = frame
                 stop_down = True
                 break
         if stop_down or not found:
             break
 
-    # ⑥⑦ fill both sides of the peak frame by frame
+    # ⑥⑦ scan every integer frame in the settled search window. The coarse walk
+    # above finds a useful center, but a falling sample cannot rule out a nearby
+    # isolated damage peak, so the fine pass must not stop on damage alone.
     fill_cap = settings.max_offset + (settings.outer_probes + 2) * max(1, step)
-    log(f"⑥ 峰值 {peak_frame} 左侧逐帧补齐")
-    left = max(settings.frame_min, peak_frame - fill_cap, blocked_frame or settings.frame_min)
-    for frame, metric in walk(list(range(peak_frame - 1, left - 1, -1)), "fillL"):
+    left = max(settings.frame_min, min(baseline_frame, peak_frame) - fill_cap)
+    right = min(settings.frame_max, max(baseline_frame, peak_frame) + fill_cap)
+    log(f"⑥⑦ 对搜索区间 {left}~{right} 连续逐帧扫描（已测帧复用）")
+    for frame, metric in walk(list(range(peak_frame - 1, left - 1, -1)), "sweepDown"):
         if metric > peak_metric:
             peak_metric, peak_frame = metric, frame
-        if metric + settings.peak_tolerance < peak_metric:
-            break
-        if cannot_fire(frame):
-            break
-    log(f"⑦ 峰值 {peak_frame} 右侧逐帧补齐")
-    right = min(settings.frame_max, peak_frame + fill_cap)
-    for frame, metric in walk(list(range(peak_frame + 1, right + 1)), "fillR"):
+    for frame, metric in walk(list(range(peak_frame + 1, right + 1)), "sweepUp"):
         if metric > peak_metric:
             peak_metric, peak_frame = metric, frame
-        if metric + settings.peak_tolerance < peak_metric:
-            break
     return peak_frame, peak_metric
 
 

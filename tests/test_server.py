@@ -10,7 +10,10 @@ import pytest
 
 from PcrTimelineTester import settings as settings_mod
 from PcrTimelineTester.search import SearchSettings, ThresholdMode
-from PcrTimelineTester.server import DEFAULT_PORT, HostedServer, endpoint_for, find_server, port_open
+from PcrTimelineTester.server import (
+    DEFAULT_PORT, HostedServer, archive_paths, compare_archives, endpoint_for,
+    find_server, port_open, update_server_archive,
+)
 
 
 def _fake_install(root: Path) -> Path:
@@ -40,6 +43,99 @@ def test_find_server_reports_nothing_when_missing(tmp_path) -> None:
 def test_endpoint_for_builds_the_simulate_url() -> None:
     assert endpoint_for(8080) == "http://127.0.0.1:8080/simulate"
     assert endpoint_for(int(DEFAULT_PORT)).endswith("/simulate")
+
+
+def test_archive_paths_locate_server_and_gui_saves(tmp_path) -> None:
+    exe = _fake_install(tmp_path / "2.11.0")
+    assert archive_paths(exe) == (
+        tmp_path / "2.11.0" / "server" / "存档.json",
+        tmp_path / "2.11.0" / "存档.json",
+    )
+
+
+def test_compare_archives_compares_json_values(tmp_path) -> None:
+    server_archive = tmp_path / "server.json"
+    gui_archive = tmp_path / "gui.json"
+    server_archive.write_text('{"version":1,"nested":{"value":2}}', encoding="utf-8")
+    gui_archive.write_text('{"nested":{"value":2},"version":1}', encoding="utf-8")
+    assert compare_archives(server_archive, gui_archive) == (True, "server 存档与外部 GUI 存档一致")
+    gui_archive.write_text('{"nested":{"value":3},"version":1}', encoding="utf-8")
+    valid, message = compare_archives(server_archive, gui_archive)
+    assert valid is True
+    assert "nested.value" in message
+    gui_archive.write_text(
+        '{"nested":{"value":2,"newNested":4},"version":1,"newField":5}', encoding="utf-8",
+    )
+    assert compare_archives(server_archive, gui_archive) == (True, "server 存档与外部 GUI 存档一致")
+
+
+def test_compare_archives_decodes_json_objects_stored_as_strings(tmp_path) -> None:
+    server_archive = tmp_path / "server.json"
+    gui_archive = tmp_path / "gui.json"
+    key = "PCRCaculator.MainManager+VersionData"
+    server_archive.write_text(json.dumps({key: json.dumps({
+        "JpDatabaseVersion": 10071700,
+        "JpDatabaseSource": 1,
+        "TwDatabaseVersion": 620008,
+        "useQA": False,
+    })}), encoding="utf-8")
+    gui_archive.write_text(json.dumps({key: json.dumps({
+        "JpDatabaseVersion": 10071700,
+        "JpDatabaseSource": 1,
+        "TwDatabaseVersion": 620008,
+        "LastSuccessfulDatabaseVersion": 10071700,
+        "LastSuccessfulDatabaseSource": 1,
+        "useQA": False,
+    })}), encoding="utf-8")
+    assert compare_archives(server_archive, gui_archive) == (
+        True, "server 存档与外部 GUI 存档一致",
+    )
+
+    gui_data = json.loads(gui_archive.read_text(encoding="utf-8"))
+    nested = json.loads(gui_data[key])
+    nested["JpDatabaseVersion"] = 10071701
+    gui_data[key] = json.dumps(nested)
+    gui_archive.write_text(json.dumps(gui_data), encoding="utf-8")
+    valid, message = compare_archives(server_archive, gui_archive)
+    assert valid is True
+    assert message == f"存档值不同：{key}.JpDatabaseVersion"
+
+
+def test_update_server_archive_changes_only_existing_server_fields(tmp_path) -> None:
+    server_archive = tmp_path / "server.json"
+    gui_archive = tmp_path / "gui.json"
+    server_archive.write_text(
+        '{"version":1,"nested":{"old":1,"serverOnly":2},"serverOnly":3}', encoding="utf-8",
+    )
+    gui_archive.write_text(
+        '{"version":2,"nested":{"old":4,"guiOnly":5},"guiOnly":6}', encoding="utf-8",
+    )
+    update_server_archive(server_archive, gui_archive)
+    assert json.loads(server_archive.read_text(encoding="utf-8")) == {
+        "version": 2,
+        "nested": {"old": 4, "serverOnly": 2},
+        "serverOnly": 3,
+    }
+
+
+def test_update_server_archive_merges_embedded_json_fields_only(tmp_path) -> None:
+    server_archive = tmp_path / "server.json"
+    gui_archive = tmp_path / "gui.json"
+    key = "PCRCaculator.MainManager+VersionData"
+    server_archive.write_text(json.dumps({key: json.dumps({
+        "JpDatabaseVersion": 1,
+        "useQA": False,
+    })}), encoding="utf-8")
+    gui_archive.write_text(json.dumps({key: json.dumps({
+        "JpDatabaseVersion": 2,
+        "useQA": True,
+        "LastSuccessfulDatabaseVersion": 2,
+    })}), encoding="utf-8")
+
+    update_server_archive(server_archive, gui_archive)
+
+    saved = json.loads(server_archive.read_text(encoding="utf-8"))
+    assert json.loads(saved[key]) == {"JpDatabaseVersion": 2, "useQA": True}
 
 
 def test_port_open_detects_a_listening_socket() -> None:

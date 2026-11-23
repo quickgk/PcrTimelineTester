@@ -306,7 +306,7 @@ def write_anneal_report(path: Path, summary: dict) -> None:
     lines.append("## 结论")
     lines.append("")
     if summary.get("cancelled"):
-        lines.append("> 本次运行被中断，**没有导出结果轴**（原存档保持原样；可以续跑）。")
+        lines.append("> 本次运行已停止，可从检查点续跑。")
         lines.append("")
     baseline = summary.get("baseline") or 0
     final = summary.get("final") or 0
@@ -319,8 +319,13 @@ def write_anneal_report(path: Path, summary: dict) -> None:
                 f"- :warning: 语义起点和帧轴伤害差了 {_signed_text(delta)}，"
                 "说明语义口径或 UB 条件和这条轴对不上，下面的数字不可信"
             )
-    lines.append(f"- 基线期望伤害：{_int_text(baseline)}")
-    lines.append(f"- 最优期望伤害：{_int_text(final)}（{_signed_text(float(final) - float(baseline))}）")
+    lines.append(f"- 基线评分伤害均值：{_int_text(baseline)}")
+    lines.append(f"- 最终评分伤害均值：{_int_text(final)}（{_signed_text(float(final) - float(baseline))}）")
+    export = summary.get("export") or {}
+    if export.get("actual_damage") is not None:
+        lines.append(f"- 存档种子实伤：{_int_text(export['actual_damage'])}")
+        expected = export.get("expected_damage")
+        lines.append(f"- 存档种子期望伤害：{_int_text(expected) if expected is not None else '算器未返回'}")
     lines.append(
         f"- 迭代：跑到第 {summary.get('iterations')} 次（共 {summary.get('total_iterations')} 次），"
         f"最优来自第 {summary.get('best_iteration')} 次"
@@ -406,11 +411,20 @@ def write_roster_report(path: Path, summary: dict, *, names: dict[int, str] | No
     lines.append("")
     lines.append(f"- 轴文件：`{summary.get('excel')}`")
     lines.append(f"- 运行目录：`{summary.get('run_dir')}`")
-    lines.append("- 优化模式：阵容搜索（把所有队伍组合排完）")
+    chain_count = int(summary.get("chain_teams") or 1)
+    lines.append(
+        "- 优化模式：黎明界连战搜索（首队使用时间轴 HP，后续按敌人 HP 状态传递）"
+        if chain_count > 1 else "- 优化模式：阵容搜索（把所有队伍组合排完）"
+    )
     lines.append(
         f"- 接口：`{summary.get('endpoint')}`（战斗 {summary.get('battle_time')} 秒，种子 {summary.get('seed')}）"
     )
     lines.append(f"- 候选：{len(summary.get('pool') or [])} 个角色，队伍固定 5 人")
+    if chain_count > 1:
+        lines.append(
+            f"- 连战：{chain_count} 队，首队 HP 来自导入时间轴和当前敌人数据，"
+            f"每层保留 {summary.get('beam_width')} 个顺序分支"
+        )
     if groups:
         for group in groups:
             members = "、".join(names.get(int(unit), str(unit)) for unit in (group.get("members") or []))
@@ -439,12 +453,27 @@ def write_roster_report(path: Path, summary: dict, *, names: dict[int, str] | No
     lines.append("")
     lines.append("| 队伍 | 角色 | 操作 |")
     lines.append("| --- | --- | --- |")
-    team = export.get("team") or []
-    toggles = export.get("toggles") or []
-    if team:
-        text = lineup_names(team, names)
-        operation = lineup_text(team, toggles, names)
-        lines.append(f"| {_cell('最优阵容（按站位）')} | {_cell(text)} | {_cell(operation)} |")
+    chain = summary.get("best_chain") or export.get("teams") or []
+    if chain_count > 1 and chain:
+        lines.append("| 队序 | 角色 | 操作 | 队伍伤害 | 敌方 HP |")
+        lines.append("| --- | --- | --- | ---: | --- |")
+        for index, item in enumerate(chain, start=1):
+            members = item.get("team") or []
+            toggles = item.get("toggles") or []
+            before = sum((item.get("initial_hp_by_seed") or [{}])[0].values())
+            after = sum((item.get("final_hp_by_seed") or [{}])[0].values())
+            lines.append(
+                f"| {index} | {_cell(lineup_names(members, names))} "
+                f"| {_cell(lineup_text(members, toggles, names))} "
+                f"| {_int_text(item.get('damage'))} | {before:,} → {after:,} |"
+            )
+    else:
+        team = export.get("team") or []
+        toggles = export.get("toggles") or []
+        if team:
+            text = lineup_names(team, names)
+            operation = lineup_text(team, toggles, names)
+            lines.append(f"| {_cell('最优阵容（按站位）')} | {_cell(text)} | {_cell(operation)} |")
     lines.append("")
     lines.append("## 说明")
     lines.append("")
@@ -452,20 +481,40 @@ def write_roster_report(path: Path, summary: dict, *, names: dict[int, str] | No
     if teams:
         lines.append(f"## 前 {len(teams)} 支队伍")
         lines.append("")
-        lines.append("| # | 队伍 | 操作 | 伤害 | EX 饰品 |")
-        lines.append("| --- | --- | --- | --- | --- |")
+        policy = summary.get("gear_policy")
+        clan_locks = policy.get("clan_ex_locks", {}) if isinstance(policy, dict) else {}
+        if chain_count > 1:
+            lines.append("| # | 连战顺序 | 分队与伤害 | 最终敌方 HP |")
+        else:
+            lines.append("| # | 队伍 | 操作 | 伤害 | EX 装备 |")
+        lines.append("| --- | --- | --- | --- |" if chain_count > 1 else "| --- | --- | --- | --- | --- |")
         for rank, item in enumerate(teams, start=1):
+            if chain_count > 1:
+                stages = item.get("teams") or []
+                sequence = " → ".join(
+                    f"{lineup_names(stage.get('team') or [], names)} ({_int_text(stage.get('damage'))})"
+                    for stage in stages
+                )
+                final_hp = sum((item.get("final_hp_by_seed") or [{}])[0].values())
+                lines.append(
+                    f"| {rank} | {len(stages)} 队 | {_cell(sequence)} | {final_hp:,} |"
+                )
+                continue
             members = item.get("team") or []
             flags = item.get("toggles") or []
             text = lineup_names(members, names)
             operation = lineup_text(members, flags, names)
             lines.append(
                 f"| {rank} | {_cell(text)} | {_cell(operation)} | {_int_text(item.get('damage'))} | "
-                f"{_cell(accessory_text(members, item.get('accessories'), names))} |"
+                f"{_cell(accessory_text(members, item.get('accessories'), names, clan_ex_locks=clan_locks))} |"
             )
         lines.append("")
-    lines.append("- 每支候选队伍都把「每个人 AUTO / SET」的组合各打一遍（5 人 = 32 种），"
-                 "取伤害最高的那种作为这支队的分；上表记下最终采用的操作。")
+    if chain_count > 1:
+        lines.append("- 每个连战分支按当前逐敌 HP 重新评估可选队伍和 AUTO/SET 组合；分支宽度限制会影响搜索结果。")
+        lines.append("- 每队伤害按敌方总 HP 实际减少量计算，并按回包的逐敌结束 HP 传给下一队。")
+    else:
+        lines.append("- 每支候选队伍都把「每个人 AUTO / SET」的组合各打一遍（5 人 = 32 种），"
+                     "取伤害最高的那种作为这支队的分；上表记下最终采用的操作。")
     lines.append("- 请求里不带导入轴的帧：`O` = SET（一有机会就按），`X` = AUTO（角色自己找时机，靠 `IsAutoMode`）。")
     lines.append("- 角色按游戏里的站位（攻击范围从小到大）排列，队伍里的先后只是枚举顺序。")
     lines.append("- 分组里设了最少人数的，每支队伍先抽够这个人数，剩下的名额从未分组的角色里补；"
@@ -477,24 +526,26 @@ def write_roster_report(path: Path, summary: dict, *, names: dict[int, str] | No
 
 
 def write_zero_report(path: Path, summary: dict, *, names: dict[int, str] | None = None) -> None:
-    """0 押轴的报告：退火找到的逐刀 O/X 设定与刷新过程。"""
+    """低押报告：逐刀操作与刷新过程。"""
+    from .zero import zero_search_scale
+
     names = names or {}
     best = summary.get("best") or {}
     units = [int(unit) for unit in (summary.get("units") or ())]
     plan = best.get("plan") or []
     lines: list[str] = []
-    lines.append("# PCR 0押轴结果")
+    lines.append("# PCR 低押结果")
     lines.append("")
     lines.append(f"- 轴文件：`{summary.get('excel')}`")
     lines.append(f"- 运行目录：`{summary.get('run_dir')}`")
-    lines.append("- 优化模式：0押轴（整场不打手动 UB，退火逐刀决定 O=SET / X=AUTO）")
+    lines.append(f"- 优化模式：低押（最高押数 {int(summary.get('max_presses') or 0)}，实际押数 {int(best.get('presses') or 0)}；程序生成完整 UB 帧并关闭 AUTO/SET）")
     lines.append(
         f"- 接口：`{summary.get('endpoint')}`（战斗 {summary.get('battle_time')} 秒，种子 {summary.get('seed')}）"
     )
     if units:
         lines.append(f"- 站位：{lineup_names(units, names)}")
     lines.append(
-        f"- 退火规模：{_int_text(summary.get('iterations'))} 轮 × 每轮 {_int_text(summary.get('batch'))} 个候选 × "
+        f"- 搜索规模：{zero_search_scale(summary)}，"
         f"{_int_text(summary.get('samples'))} 个种子；实际模拟 {_int_text(summary.get('battles'))} 场"
     )
     lines.append(
@@ -503,25 +554,40 @@ def write_zero_report(path: Path, summary: dict, *, names: dict[int, str] | None
     )
     baseline = summary.get("baseline") or {}
     lines.append(
-        f"- 基线：纯 SET {_int_text(baseline.get('set_damage'))} ／ 纯 AUTO {_int_text(baseline.get('auto_damage'))}"
+        f"- 起点对照：全选立即释放时机 {_int_text(baseline.get('set_damage'))} ／ 全选等待收招时机 {_int_text(baseline.get('auto_damage'))}"
     )
-    lines.append(f"- 属性：{'满级满 Rank' if summary.get('to_max_attr') else '沿用轴里的练度'}")
+    lines.append("- 属性：沿用轴里的练度")
     lines.append("")
     lines.append("## 结论")
     lines.append("")
     lines.append(f"- 最优期望伤害：{_int_text(best.get('damage'))}")
+    if best.get("actual_damage") is not None:
+        lines.append(f"- 存档种子实伤：{_int_text(best.get('actual_damage'))}")
+    if best.get("expected_damage") is not None:
+        lines.append(f"- 首种子期望伤害：{_int_text(best.get('expected_damage'))}")
+    lines.append(f"- 首种子实放 UB：{_int_text(best.get('ub_count'))} 发")
     lines.append(f"- 战斗帧 / 结果：{_int_text(best.get('frames'))} 帧 / {_result_label(best.get('result'))}")
     if summary.get("result_workbook"):
-        lines.append(f"- 结果表：`{summary.get('result_workbook')}`（锚点方案在「0押结果」中逐刀列出）")
+        lines.append(f"- 结果表：`{summary.get('result_workbook')}`（逐刀操作见「低押结果」）")
+    reduced = summary.get("reduced")
+    if reduced:
+        lines.extend(["", "## 低押参照", "",
+                      f"- 期望伤害：{_int_text(baseline.get('reference_damage'))} → {_int_text(reduced['damage'])}",
+                      f"- 首种子实放 UB：{baseline['reference_ub_count']} → {reduced['ub_count']} 发",
+                      f"- 手动押数：{reduced['reference_presses']} → {reduced['presses']} 次",
+                      f"- 实测参照替换：{reduced['tested']} 条"])
+        if summary.get("reduced_workbook"):
+            lines.append(f"- 结果表：`{summary['reduced_workbook']}`")
+        lines.extend(["", *("- " + step for step in reduced["steps"])])
     lines.append("")
     lines.append("## 最优方案的逐刀设定")
     lines.append("")
-    lines.append("| 站位 | 角色 | 逐刀设定（O=SET、X=AUTO） |")
+    lines.append("| 站位 | 角色 | 逐刀设定（O=立即释放、X=等待收招） |")
     lines.append("| --- | --- | --- |")
     for index, unit in enumerate(units if not best.get("steps") else ()):
         flags = plan[index] if index < len(plan) else []
-        body = "".join("O" if flag else "X" for flag in flags) or "O"
-        tail = "O" if (flags[-1] if flags else True) else "X"
+        body = "".join("O" if flag else "X" for flag in flags) or "X"
+        tail = "O" if flags and flags[-1] else "X"
         lines.append(f"| {index + 1} | {_cell(names.get(unit, str(unit)))} | `{body}`（之后一律 {tail}） |")
     lines.append("")
     if best.get("steps"):
@@ -530,7 +596,8 @@ def write_zero_report(path: Path, summary: dict, *, names: dict[int, str] | None
     if history:
         lines.append("## 刷新记录")
         lines.append("")
-        lines.append("| 轮次 | 逐刀设定 | 期望伤害 |")
+        step = "代数" if summary.get("algorithm") == "ga" else "轮次"
+        lines.append(f"| {step} | 逐刀设定 | 期望伤害 |")
         lines.append("| --- | --- | --- |")
         for item in history:
             lines.append(
@@ -539,12 +606,12 @@ def write_zero_report(path: Path, summary: dict, *, names: dict[int, str] | None
         lines.append("")
     lines.append("## 说明")
     lines.append("")
-    lines.append("- 0 押可在自身 TP 满或队友 UB 时切换操作：`O` = 到点就按（SET），`X` = 不按，交给自动（会等角色空下来）。")
+    lines.append("- 低押可在自身 TP 满或队友 UB 时选择操作：`O` = 在可用时机立即放 UB，`X` = 等当前技能自然结束再放 UB。每次模拟都发送完整 UB 帧。")
     lines.append("- 判据取自接口：`Stats.TpChangeEvents` 里 `CrossedReady` 的那一帧就是 TP 刚满的帧（`CalcStats` 带 256 才有）。某个角色第 k 刀选 `O`，就把第 k 个 TP 满帧写进 `UBExecTimeList`。")
     lines.append("- 同一角色逐刀可以不一样：`O X O O …` 表示第一次 TP 满时按、第二次不按、第三次起都按；表里省略的刀一律沿用最后一刀。")
     lines.append("- 刀数不写死：跳过一刀会让后面 TP 满的时机整体变化，所以每轮都用最近一次回包重新算 TP 满帧，能按出 14 刀时也会排到 14 刀（上限「最多几刀」）。")
-    lines.append("- 逐刀 O/X 分支中，`SetToggles` 全关、`IsAutoMode` 开（没写进帧表的刀由自动兜底）。")
-    lines.append("- 中断不会导出结果表，`state.json` 记着当前最优方案，`resume` 接着跑。")
+    lines.append("- 所有请求均关闭 `IsAutoMode`、`IsSetMode`，且 `SetToggles` 全关。")
+    lines.append("- 主动停止会保存「停止时最高结果.xlsx」和 `state.json`，可用 `resume` 续跑。")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
