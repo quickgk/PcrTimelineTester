@@ -513,6 +513,31 @@ def test_zero_depth_polishes_the_imported_axis_and_verifies_export(tmp_path):
     assert spec.read_save(session.workbook).frames == [[301], *BASE[1:]]
 
 
+def test_full_interval_sweep_tests_legal_frames_and_accepts_replayed_gain(tmp_path):
+    from PcrTimelineTester.cycle import Branch
+
+    class SweepClient(Battles):
+        def evaluate(self, axes):
+            outcomes = []
+            for axis in axes:
+                self.battles += 1
+                score = 150 if axis[0] == (390,) else 100
+                outcomes.append(BattleOutcome(metric=score, damage=score, battle_frames=599, result=2,
+                                              seed=666, ub_frames=tuple(map(tuple, axis[:5]))))
+            return outcomes
+
+    save = make_save(tmp_path, [[300], [], [], [], [], [500]])
+    client = SweepClient(save.unit_ids)
+    session = CycleSession(save, CycleSettings(battle_time=10, sweep_step=100), tmp_path / "全区间扫描",
+                           client=client, log=lambda _: None)
+    job = session.job
+    baseline = Branch(((300,), (), (), (), (), (500,)), 100, (1, 0, 0, 0, 0), ("原轴",), 100, 100)
+    job.best = job.baseline = baseline
+    job._full_interval_sweep(599)
+    assert job.best.axis[0] == (390,)
+    assert job.best.metric == 150
+
+
 def test_polish_generates_three_way_permutations_with_boss_row_preserved():
     from PcrTimelineTester.cycle import polish_moves
     axis = ((500,), (500.001,), (500.002,), (), (), (900,))

@@ -30,7 +30,7 @@ from PcrTimelineTester.roster import (
     toggle_text,
     ungrouped,
 )
-from conftest import make_save
+from conftest import make_save, write_save
 
 POOL = tuple(range(1001, 1013))  # 12 个角色
 
@@ -916,3 +916,117 @@ def test_clan_star_lock_validates_all_three_slots():
     for stars in ((-2, 0, 5), (0, 0, 6), (1, 2), (1, True, 3)):
         with pytest.raises(ValueError):
             _settings(clan_ex_locks={1001: stars})
+
+
+@pytest.mark.parametrize("every_combo, count", [(False, 1), (True, 32)])
+def test_batch_roster_keeps_selected_teams_and_skips_completed_teams(tmp_path, monkeypatch, every_combo, count):
+    from PcrTimelineTester.roster_batch import RosterBatchSession
+    from PcrTimelineTester.battle_budget import batch_battles
+    from PcrTimelineTester.savefile import read_save
+
+    save = _save(tmp_path)
+    teams = (POOL[:5], POOL[5:10])
+    choices = [dict(rank=rank, team=team, damage=1000)
+               for rank, team in enumerate(teams, 1)]
+    scored = []
+
+    # Use a clan battle with explicit EX locks so the initial profiles and the
+    # evaluated roster are distinguishable even when the original save is reused.
+    save.group["selectedEnemyIDs"] = save.enemy_ids
+    write_save(save.path, save.raw)
+    locked = teams[1][0]
+    live_progress = []
+    repeated = None
+
+    def fetch(_evaluator, requests):
+        replies = []
+        for body in requests:
+            players = body["PlayerList"]
+            team = tuple(player["unitId"] for player in players)
+            if body["BattleTime"] != 1:
+                scored.append((team, tuple(body["SetToggles"])))
+                if repeated is not None:
+                    live_progress.extend(repeated.progress_snapshot())
+            if body["BattleTime"] != 1 and locked in team:
+                player = next(player for player in players if player["unitId"] == locked)
+                assert player["exEquipLevel"] == [0, 3, 5]
+            replies.append(dict(
+                Success=True, CurrentSeed=body["Settings"]["RandomSeed"], Result=0,
+                PlayerList=[dict(player, exEquip=[4101301, 4201301, 4301301], exEquipLevel=[5, 5, 5])
+                            for player in players],
+                Stats=dict(TotalDamage=500, UBTime=[[120]] * 5),
+                OnceResult=dict(exceptDamage=700),
+            ))
+        return replies
+
+    monkeypatch.setattr(TeamEvaluator, "_fetch", fetch)
+    settings = _settings(every_combo=every_combo, clan_ex_locks={locked: (-1, 3, 5)})
+    folder = tmp_path / "批量"
+    batch = RosterBatchSession(save, settings, "roster", choices, {}, folder, log=lambda _: None)
+    assert batch.run() == 0
+    assert set(tuple(row["team"]) for row in batch.summary["teams"]) == set(teams)
+    for team in teams:
+        flags = [flags for units, flags in scored if set(units) == set(team)]
+        assert len(flags) == count + 1  # 正式评分与一次导出回放
+        assert len(set(flags)) == count
+    for row in batch.summary["rows"]:
+        result = read_save(row["workbook"])
+        assert set(result.unit_ids) == set(row["team"])
+        assert result.raw["totalDamage"] == 500
+        assert row["damage"] == 700
+    scored.clear()
+    resumed = RosterBatchSession.resume(folder, log=lambda _: None)
+    assert resumed.run() == 0 and not scored
+
+    previous = [dict(item) for item in batch.summary["teams"]]
+    previous[1]["team"] = list(reversed(read_save(previous[1]["workbook"]).unit_ids))
+    repeated = RosterBatchSession(save, settings.with_changes(clan_ex_locks={}), "roster",
+                                  previous, {}, tmp_path / "第二轮", log=lambda _: None)
+    assert batch_battles(save, repeated.settings, "roster", previous) == 4 * count + 2
+    assert repeated.run() == 0
+    for row in repeated.summary["rows"]:
+        assert row["original_damage"] == 700
+        assert (repeated.run_dir / row["report"]).is_file()
+        assert row["report"] == f"第{row['rank']:03d}队-报告.md"
+        result = read_save(row["workbook"])
+        assert set(result.unit_ids) == set(row["team"])
+    expected_battles = {1: count + 1, 2: 2 * count + 1}
+    assert len(scored) == sum(expected_battles.values())
+    assert all(row["completed"] <= row["total"] for row in live_progress)
+    assert any(row["rank"] == 2 and row["completed"] == 2 * count for row in live_progress)
+    assert {row["rank"]: row["completed"] for row in repeated.progress_snapshot()} == expected_battles
+    restored = RosterBatchSession.resume(repeated.run_dir, log=lambda _: None)
+    assert {row["rank"]: row["completed"] for row in restored.progress_snapshot()} == expected_battles
+    assert "[查看报告](第001队-报告.md)" in (repeated.run_dir / "报告.md").read_text(encoding="utf-8")
+
+    from PcrTimelineTester import modes
+
+    expected = {frozenset(item["team"]): item["workbook"] for item in repeated.summary["teams"]}
+
+    def open_session(spec, source, settings, run_dir, **_):
+        assert str(source.path) == expected[frozenset(source.unit_ids)]
+        workbook = run_dir / "结果.xlsx"
+        result = SimpleNamespace(
+            job=SimpleNamespace(), workbook=workbook, summary={"final": 900},
+            close=lambda: None,
+        )
+
+        def run():
+            write_save(workbook, source.raw)
+            return 0
+
+        result.run = run
+        return result
+
+    def unexpected_fetch(*_):
+        pytest.fail("有上一轮结果轴时应直接接着优化")
+
+    monkeypatch.setattr(modes.ModeSpec, "open_session", open_session)
+    monkeypatch.setattr(TeamEvaluator, "_fetch", unexpected_fetch)
+    for mode in ("ga", "cycle"):
+        previous = repeated.summary["teams"]
+        repeated = RosterBatchSession(save, settings, mode, previous, {},
+                                      tmp_path / mode, log=lambda _: None)
+        assert repeated.run() == 0
+        assert all(item["search"] == mode and item["damage"] == 900 for item in repeated.summary["teams"])
+        expected = {frozenset(item["team"]): item["workbook"] for item in repeated.summary["teams"]}

@@ -57,12 +57,22 @@ class CycleSettings:
     review_seeds: int = 0
     flat_layers: int = 4
     timing_radius: int = 0
+    sweep_step: int = 0
+    lock_until: int = 0
 
     def __post_init__(self):
-        if self.depth == 0 and self.polish_stalls == 0:
-            raise ValueError("搜索层数为 0 时，精调持平轮数至少设为 1。")
+        if self.depth == 0 and self.polish_stalls == 0 and self.sweep_step == 0:
+            raise ValueError("搜索层数为 0 时，请启用精调或全区间扫描。")
         if not 0 <= self.timing_radius <= 24:
             raise ValueError("容错复测半径须在 0 至 24 帧之间。")
+        if not 0 <= self.sweep_step <= 120:
+            raise ValueError("全区间扫描步长须在 0 至 120 帧之间。")
+        if not 0 <= self.lock_until <= FRAME_CEILING:
+            raise ValueError("锁定前缀结束帧须在 0 至 5399 帧之间。")
+
+    @property
+    def polish_limit(self):
+        return max(self.polish_stalls, int(self.sweep_step > 0))
 
 
 Axis = tuple[tuple[float, ...], ...]
@@ -1162,6 +1172,61 @@ def polish_moves(axis, trace, end, limit, round_no):
     return found
 
 
+def scan_frames(start, stop, step):
+    if start <= stop:
+        yield from range(start, stop + 1, step)
+        if (stop - start) % step:
+            yield stop
+
+
+def coordinate_scan(axis, role, slot, first, end, step):
+    lane = axis[role]
+    old = lane[slot]
+    if base_frame(old) < first:
+        return
+    start = max(first, base_frame(lane[slot - 1]) + 1) if slot else first
+    stop = min(end, base_frame(lane[slot + 1]) - 1) if slot + 1 < len(lane) else end
+    for frame in scan_frames(start, stop, step):
+        if frame != base_frame(old):
+            yield Move("全区间移刀", role, old, with_frac(old, frame), "相邻排定 UB 之间")
+
+
+def structure_scan(axis, role, first, end, step):
+    lane = axis[role]
+    cuts = tuple(map(base_frame, lane))
+    for left, right in zip((first - 1, *cuts), (*cuts, end + 1), strict=True):
+        for frame in scan_frames(max(first, left + 1), min(end, right - 1), max(8, step)):
+            yield Move("区间插刀", role, None, frame, "相邻排定 UB 之间")
+    for old in lane:
+        if base_frame(old) >= first:
+            yield Move("逐刀消融", role, old, None, "删除单个 UB")
+    for frame in dict.fromkeys(cuts[:-1]):
+        if frame >= first:
+            yield Suffix(role, frame, (), "比较截断后的整场伤害", "尾段消融")
+
+
+def tail_scan(axis, first, end, step):
+    cut = max(first, (end + 1) // 2)
+    tails = []
+    start, stop = first - end, end - first
+    for role, lane in enumerate(axis[:5]):
+        index = bisect_left(lane, cut)
+        if index == len(lane):
+            continue
+        tails.append((role, lane[index:]))
+        earliest = max(first, base_frame(lane[index - 1]) + 1) if index else first
+        start = max(start, earliest - base_frame(lane[index]))
+        stop = min(stop, end - base_frame(lane[-1]))
+    if tails:
+        for offset in scan_frames(start, stop, step):
+            if offset:
+                yield GroupMove(tuple(
+                    Suffix(role, cut, tuple(with_frac(value, base_frame(value) + offset) for value in tail),
+                           f"整体偏移 {offset:+d} 帧")
+                    for role, tail in tails
+                ), "后半场平移")
+
+
 class CycleClient(SimulatorClient):
     def timing_review(self, axis, end, radius, cancelled):
         baseline = self._post_cached([self.request_for(axis, seed) for seed in self.seeds])
@@ -1302,6 +1367,7 @@ class CycleJob:
         self.donors = []
         self.by_count = {}
         self._candidate_pool = None
+        self.parallel_candidates = True
         self.progress_stage = "准备"
         if state and state.get("mode") != "cycle":
             raise ValueError("续跑状态与循环搜索模式不匹配。")
@@ -1342,7 +1408,7 @@ class CycleJob:
                     by_count={k: asdict(v) for k, v in self.by_count.items()})
 
     def evaluate(self, proposals):
-        keys = list(proposals)
+        keys = [axis for axis in proposals if self.preserves_prefix(axis)]
         result = []
         width = max(1, self.settings.batch_size // self.settings.samples)
         missing = [axis for axis in keys if axis not in self.results]
@@ -1361,6 +1427,13 @@ class CycleJob:
         if len(self.results) > 12000:
             self.results = {axis: self.results[axis] for axis in keys}
         return result
+
+    def preserves_prefix(self, axis):
+        if not self.settings.lock_until or self.baseline is None:
+            return True
+        cut = self.settings.lock_until + 1
+        return all(row[:bisect_left(row, cut)] == original[:bisect_left(original, cut)]
+                   for row, original in zip(axis[:5], self.baseline.axis[:5], strict=True))
 
     def confirmed_ranking(self, branches, incumbent):
         ranked = sorted(branches, key=lambda b: -b.metric)
@@ -1385,7 +1458,10 @@ class CycleJob:
         seeds = {}
         if self.save.has_frames:
             seeds[axis] = ("原帧轴",)
-        if (self.settings.depth or not seeds) and not getattr(self.client, "imported_modes_materialized", False):
+        if self.settings.lock_until and not seeds:
+            raise TuneError("锁定前缀需要可回放的起始帧轴。")
+        if (not self.settings.lock_until and (self.settings.depth or not seeds)
+                and not getattr(self.client, "imported_modes_materialized", False)):
             for name, rows in self.client.openings(axis[5:]):
                 key = axis_key(rows) + axis[5:]
                 seeds.setdefault(key, (f"{name} 开场转为手动帧轴",))
@@ -1478,14 +1554,15 @@ class CycleJob:
             trace = self.trace(b)
             tasks.append((b, trace, end, self.settings.candidates, donors, len(self.history),
                           b.axis == self.best.axis))
-        if type(self.client) is CycleClient and len(tasks) > 1:
+        parallel = self.parallel_candidates and type(self.client) is CycleClient and len(tasks) > 1
+        if parallel:
             workers = min(len(tasks), max(1, (os.cpu_count() or 2) - 1))
             if self._candidate_pool is None:
                 self._candidate_pool = ProcessPoolExecutor(max_workers=workers)
             generated = self._candidate_pool.map(_generate_parent_choices, tasks)
         else:
             generated = map(_generate_parent_choices, tasks)
-        self.progress_stage = "并行生成候选" if type(self.client) is CycleClient and len(tasks) > 1 else "生成候选"
+        self.progress_stage = "并行生成候选" if parallel else "生成候选"
         for b, choices in generated:
             if b.axis == self.best.axis:
                 self.add_common_bursts(choices, b, end)
@@ -1644,6 +1721,19 @@ class CycleJob:
         parent = self.best
         round_no = len(self.polish_history)
         end = min(FRAME_CEILING, self.settings.battle_time * 60 - 1)
+        tested = self._local_polish(parent, end, round_no) if self.settings.polish_stalls else 0
+        if self.stop.is_set():
+            return
+        self.polish_history.append(dict(damage=self.best.metric, gain=self.best.metric - parent.metric,
+                                        candidates=tested, sweep_candidates=0,
+                                        sweep_complete=not bool(self.settings.sweep_step)))
+        scanned = self._full_interval_sweep(end) if self.settings.sweep_step else 0
+        gain = self.best.metric - parent.metric
+        self.polish_history[-1].update(damage=self.best.metric, gain=gain, candidates=tested + scanned,
+                                       sweep_candidates=scanned, sweep_complete=not self.stop.is_set())
+        self.log(f"精调第 {round_no + 1} 轮，测试 {tested + scanned} 条候选，整场提升 {gain:,.0f}。")
+
+    def _local_polish(self, parent, end, round_no):
         trace = self.trace(parent)
         proposals = polish_moves(parent.axis, trace, end, self.settings.candidates, round_no)
         add_burst_choices(proposals, parent.axis, trace, end, max(1, self.settings.candidates // 4))
@@ -1652,34 +1742,71 @@ class CycleJob:
         for axis, move in loci.items():
             proposals.setdefault(axis, move)
         paths = {axis: (*parent.path, move.describe(self.names)) for axis, move in proposals.items()}
+        return self._polish_candidates(paths, end)
+
+    def _polish_candidates(self, paths, end, *, exact=False):
+        paths = {axis: path for axis, path in paths.items() if self.preserves_prefix(axis)}
         ranked = self.evaluate(paths)
-        if self.stop.is_set():
-            return
-        self.record_counts(ranked)
-        for candidate in sorted(ranked, key=lambda b: -b.metric):
-            if candidate.metric <= parent.metric:
-                break
-            # 排队或未消费的输入可能虚增刀数，以实放轴再打一遍。
-            actual = self.behavior[candidate.axis] + candidate.axis[5:]
-            if self.stop.is_set():
-                return
-            evaluate_fresh = getattr(self.client, "evaluate_fresh", self.client.evaluate)
-            replay = evaluate_fresh([actual])[0]
-            if (replay.metric == candidate.metric and replay.damage == candidate.actual_damage
-                    and replay.first_expected == candidate.expected_damage and replay.ub_frames[:5] == actual[:5]
-                    and not replay.warnings and (replay.result == 0 or replay.battle_frames >= end)):
-                self.best = Branch.measured(actual, candidate.path, replay)
-                self.record_counts([self.best])
-                break
+        if not self.stop.is_set():
+            if not exact:
+                self.record_counts(ranked)
+            for candidate in sorted(ranked, key=lambda branch: -branch.metric):
+                if self.stop.is_set() or candidate.metric <= self.best.metric:
+                    break
+                actual = self.behavior[candidate.axis] + candidate.axis[5:]
+                if (exact and actual != candidate.axis) or not self.preserves_prefix(actual):
+                    continue
+                evaluate_fresh = getattr(self.client, "evaluate_fresh", self.client.evaluate)
+                replay = evaluate_fresh([actual])[0]
+                if (replay.metric == candidate.metric and replay.damage == candidate.actual_damage
+                        and replay.first_expected == candidate.expected_damage
+                        and replay.ub_frames[:5] == actual[:5] and not replay.warnings
+                        and (replay.result == 0 or replay.battle_frames >= end)):
+                    self.best = Branch.measured(actual, candidate.path, replay)
+                    self.record_counts([self.best])
+                    self.traces = {axis: trace for axis, trace in self.traces.items() if axis == actual}
+                    break
         self.behavior.clear()
-        self.traces = {p: t for p, t in self.traces.items() if p == self.best.axis}
-        gain = self.best.metric - parent.metric
-        self.polish_history.append(dict(damage=self.best.metric, gain=gain, candidates=len(paths)))
-        self.log(f"精调第 {round_no + 1} 轮，测试 {len(paths)} 条轴，整场提升 {gain:,.0f}。")
+        return len(ranked)
+
+    def _scan_group(self, parent, moves, end, *, exact=False):
+        chunk_size = max(1, self.settings.batch_size // self.settings.samples)
+        tested = 0
+        while not self.stop.is_set() and (batch := list(islice(moves, chunk_size))):
+            paths = {}
+            for move in batch:
+                axis = move.apply(parent.axis, end)
+                if axis is not None and axis != parent.axis:
+                    paths.setdefault(axis, (*parent.path, move.describe(self.names)))
+            tested += self._polish_candidates(paths, end, exact=exact)
+        return tested
+
+    def _full_interval_sweep(self, end):
+        first = max(FRAME_FLOOR, self.settings.lock_until + 1)
+        step = self.settings.sweep_step
+        tested = 0
+        for role in range(5):
+            self.progress_stage = f"全区间扫描：{self.names[role]}"
+            for slot in range(len(self.best.axis[role])):
+                if self.stop.is_set():
+                    return tested
+                parent = self.best
+                tested += self._scan_group(parent, coordinate_scan(parent.axis, role, slot, first, end, step),
+                                           end, exact=True)
+            parent = self.best
+            tested += self._scan_group(parent, structure_scan(parent.axis, role, first, end, step), end)
+        self.progress_stage = "扫描后半场整体平移"
+        parent = self.best
+        tested += self._scan_group(parent, tail_scan(parent.axis, first, end, step), end, exact=True)
+        if self.polish_history:
+            self.polish_history[-1]["sweep_complete"] = not self.stop.is_set()
+        return tested
 
     def needs_polish(self):
-        n = self.settings.polish_stalls
-        return n > 0 and (len(self.polish_history) < n or any(r["gain"] > 0 for r in self.polish_history[-n:]))
+        n = self.settings.polish_limit
+        return n > 0 and (len(self.polish_history) < n
+                          or any(row["gain"] > 0 or not row.get("sweep_complete", True)
+                                 for row in self.polish_history[-n:]))
 
 
 class CycleSession:
@@ -1814,6 +1941,8 @@ class CycleSession:
                  *(f"{n} 发　{b.metric:,.0f}　{b.counts}" for n,b in sorted(job.by_count.items()))]
         if job.polish_history:
             lines.append(f"精调 {len(job.polish_history)} 轮，连续 {self.settings.polish_stalls} 轮持平。")
+            if self.settings.sweep_step:
+                lines.append(f"精调后逐刀扫描相邻实放 UB 间隔，步长 {self.settings.sweep_step} 帧。")
         if paired:
             for key, label in (("metric", "评分（优先蓝字）"), ("damage", "黑字")):
                 gains = [r[f"best_{key}"] - r[f"original_{key}"] for r in paired]
@@ -1868,6 +1997,7 @@ class CycleSession:
                             battles=job.simulations, cache_hits=getattr(job.client, "cache_hits", 0),
                             cache_misses=getattr(job.client, "cache_misses", 0),
                             polish_history=job.polish_history,
+                            sweep_step=self.settings.sweep_step,
                             paired_review=paired, timing_radius=self.settings.timing_radius,
                             timing_review=timing, result_workbook=str(self.workbook))
         write_json(self.run_dir / REPORT_JSON, self.summary)

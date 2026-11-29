@@ -515,10 +515,17 @@ class TeamEvaluator:
         self._originals = {player["unitId"]: player for player in save.players}
         self._max_players: dict[int, dict] = {}
         self.highest_replay = None
+        self.post_workers = POST_WORKERS
+        self.progress_callback = None
         self._context = save.request_context(battle_time=int(settings.battle_time), battle_seed=int(settings.seed))
         self.expected_damage = True
         self._clan_ex_locks = dict(settings.clan_ex_locks) if save.is_clan_battle else {}
         self._explicit_players = not save.is_clan_battle or not settings.to_max_attr or bool(self._clan_ex_locks)
+        self.preserve_saved_players = False
+
+    def use_saved_players(self) -> None:
+        self.preserve_saved_players = True
+        self._explicit_players = True
 
     # -------------------------------------------------------- 出口
     def close(self) -> None:
@@ -532,7 +539,8 @@ class TeamEvaluator:
 
     # -------------------------------------------------------- 组请求
     def team_players(self, units: Sequence[int], accessories=()) -> list[dict]:
-        if self._explicit_players:
+        if self._explicit_players and (not self.preserve_saved_players or not self.save.is_clan_battle
+                                       or self._clan_ex_locks):
             self._prepare_players(units)
         players = []
         for index, unit in enumerate(units):
@@ -540,17 +548,26 @@ class TeamEvaluator:
             player = {key: template[key] for key in ROLE_KEYS if key in template}
             player["unitId"] = unit
             if self._explicit_players:
-                trained = self._max_players[unit]
-                player = dict(trained if self.settings.to_max_attr else self._originals.get(unit, player))
+                trained = self._max_players.get(unit, {})
+                if self.preserve_saved_players:
+                    player = dict(self._originals[unit])
+                else:
+                    player = dict(trained if self.settings.to_max_attr else self._originals.get(unit, player))
                 if self.save.is_clan_battle:
-                    player.update({k: v for k, v in trained.items() if k.startswith("exEquip")})
+                    if not self.preserve_saved_players:
+                        player.update({k: v for k, v in trained.items() if k.startswith("exEquip")})
                     if unit in self._clan_ex_locks:
                         stars = self._clan_ex_locks[unit]
                         ids = trained.get("exEquip") or []
+                        saved_ids = player.get("exEquip") or ()
+                        if self.preserve_saved_players and len(saved_ids) == len(ids) == 3:
+                            ids = [saved or default for saved, default in zip(saved_ids, ids)]
                         if len(ids) != 3 or any(s >= 0 and not item for s, item in zip(stars, ids)):
                             raise TuneError(f"算器缺少角色 {unit} 的会战 EX 装备")
                         player["exEquip"] = [item if s >= 0 else 0 for s, item in zip(stars, ids)]
                         player["exEquipLevel"] = [max(0, s) for s in stars]
+                        if self.preserve_saved_players and "exEquipSubs" in trained:
+                            player["exEquipSubs"] = trained["exEquipSubs"]
                 else:
                     player.update(normal_equipment(trained, accessories[index]))
             players.append(player)
@@ -707,7 +724,7 @@ class TeamEvaluator:
         return [best[index] for index in range(len(teams))]
 
     def _scores(self, teams, combos=None, *, boss_hp_maps_by_seed=None, seeds=None, first_gear=False):
-        if self._explicit_players:
+        if self._explicit_players and not self.preserve_saved_players:
             self._prepare_players(itertools.chain.from_iterable(teams))
         if combos is None:
             combos = self.combos()
@@ -718,7 +735,7 @@ class TeamEvaluator:
                  for gear in itertools.product(*options[index]))
         if seeds is None:
             seeds = self.settings.seeds()
-        batch = max(1, self.settings.batch_size * POST_WORKERS // len(seeds))
+        batch = max(1, self.settings.batch_size * self.post_workers // len(seeds))
         while block := list(itertools.islice(plans, batch)):
             if self.cancelled():
                 raise RosterCancelled()
@@ -765,6 +782,8 @@ class TeamEvaluator:
                             for g in fixed_groups(self.settings))):
                     self.highest_replay = dict(first["replay"], metric=score.damage,
                                                team=teams[index], toggles=flags, accessories=gear)
+                if self.progress_callback is not None:
+                    self.progress_callback(active_per_plan, score.damage)
                 yield index, score
 
     def evaluate_all(self, units: Sequence[int]) -> list[tuple[tuple[bool, ...], TeamScore]]:
@@ -800,6 +819,9 @@ class TeamEvaluator:
             frames = frame_axis(reply["Stats"].get("UBTime"), "阵容实放 UB")
             if len(frames) < TEAM_SIZE:
                 raise TuneError("算器没有返回阵容的五条实放 UB 记录")
+        candidate.raw["totalDamage"] = int(round(reply["Stats"]["TotalDamage"]))
+        expected = _expected_damage(reply)
+        candidate.raw["exceptDamage"] = int(expected) // 10000 if expected is not None else 0
         return replace(candidate, frames=frames)
 
     def _post(self, requests: list[dict], *, require_hp: bool = False) -> list[dict]:
@@ -808,7 +830,7 @@ class TeamEvaluator:
             return []
         batch = max(1, int(self.settings.batch_size))
         chunks = [requests[index:index + batch] for index in range(0, len(requests), batch)]
-        workers = max(1, min(POST_WORKERS, len(chunks)))
+        workers = max(1, min(self.post_workers, len(chunks)))
         if workers == 1:
             payloads = [self._fetch(chunk) for chunk in chunks]
         else:

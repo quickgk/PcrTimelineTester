@@ -2,8 +2,12 @@ import tkinter as tk
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from PcrTimelineTester.gui import App, DARK
+import pytest
+
+from PcrTimelineTester import modes
+from PcrTimelineTester.gui import App, AutoRun, DARK
 from PcrTimelineTester.search import ThresholdMode
+from PcrTimelineTester.session import CANCELLED, OK
 from PcrTimelineTester.settings import read_settings
 
 from conftest import make_save
@@ -15,6 +19,53 @@ class _Value:
 
     def get(self):
         return self.value
+
+
+@pytest.mark.parametrize("rounds", [2, None])
+def test_auto_run_reuses_settings_and_rolls_over_to_next_round(tmp_path, rounds):
+    app = object.__new__(App)
+    modes_in_order = (modes.GA, modes.CYCLE, modes.GA, modes.ANNEAL)
+    settings = {mode: object() for mode in modes_in_order}
+    sequence = tuple((mode, settings[mode]) for mode in modes_in_order)
+    app.auto_run = AutoRun(tmp_path, sequence, rounds)
+    app.save = SimpleNamespace(path=tmp_path / "起始.xlsx")
+    app.selection = set()
+    app._append_log = app._close_log_file = app._set_running = app.save_settings = Mock()
+    app.status_var = app.stop_button = Mock()
+    app.open_axis = Mock(side_effect=lambda path, **_: setattr(app.save, "path", path))
+    app._batch_window = None
+    app._report_error = Mock()
+    launches = []
+
+    def launch(spec, options, targets, folder):
+        launches.append((spec.key, options, app.save.path, folder))
+        workbook = folder / "结果.xlsx"
+        workbook.touch()
+        app.session = SimpleNamespace(workbook=workbook, cancel=Mock())
+
+    app._launch_search = launch
+    app._launch_auto_step()
+    for step in range(8):
+        assert app.session is not None
+        if rounds is None and step == 7:
+            app.stop()
+            app.session.cancel.assert_called_once_with()
+            app._on_finished(CANCELLED)
+        else:
+            app._on_finished(OK)
+
+    assert app.auto_run is None
+    assert len(launches) == 8
+    for index, (mode, options, source, folder) in enumerate(launches):
+        assert mode == modes_in_order[index % len(modes_in_order)]
+        assert options is settings[mode]
+        assert source == (launches[index - 1][3] / "结果.xlsx" if index else tmp_path / "起始.xlsx")
+        assert folder.parent == tmp_path
+        assert folder.name.startswith(f"{index + 1:04d}-")
+    app._report_error.assert_not_called()
+    app.status_var.set.assert_called_with(
+        "挂机完成，共 2 轮、8 步" if rounds else "挂机已停止（第 2 轮 · 4/4 · 退火）"
+    )
 
 
 def _app(*, current_team, pool, team):
@@ -43,6 +94,35 @@ def test_ex_role_names_are_available_without_opening_character_picker():
     app = _app(current_team=False, pool=(), team=team)
 
     assert App._roster_names(app) == {unit: f"角色{unit}" for unit in team}
+
+
+def test_batch_completion_reranks_updated_teams_and_preserves_selection(tmp_path):
+    a, b, c = [list(range(start, start + 5)) for start in (1001, 2001, 3001)]
+    first, second, third = [dict(team=team, damage=damage) for team, damage in zip((a, b, c), (900, 800, 700))]
+    updated = dict(third, damage=1000, workbook=str(tmp_path / "结果.xlsx"), search="ga")
+    app = object.__new__(App)
+    app._batch_window = Mock()
+    app.master = app._roster_result_tree = app._batch_stop = app._roster_close_button = Mock()
+    app._batch_controls = []
+    app._batch_closing = app._batch_close_on_finish = False
+    app._refresh_batch_progress = Mock()
+    app._render_roster_results = Mock()
+    app._restore_roster_checks = Mock()
+    app.progress = app.status_var = app._append_log = Mock()
+    app.roster_results = [first, second, third]
+    app.roster_checked = {2, 3}
+    session = SimpleNamespace(
+        selected=[second, third], settings=object(), run_dir=tmp_path / "批量", workbook=None,
+        results={2: {"status": "失败"}, 3: {"status": "完成"}},
+        summary={"teams": [updated], "completed": 1, "failed": 1}, label="批量语义 GA",
+    )
+
+    app._finish_roster_batch(session, 0)
+
+    assert app.roster_results == [updated, first, second]
+    assert app.roster_checked == {1, 3}
+    app._render_roster_results.assert_called_once_with()
+    app._restore_roster_checks.assert_called_once_with()
 
 
 def _settings_app():

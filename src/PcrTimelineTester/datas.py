@@ -65,11 +65,12 @@ def talent_label(talent: int) -> str:
 
 @dataclass(frozen=True, slots=True)
 class UnitInfo:
-    """``unit_info.php`` 里的一条：职能 / 属性 / 攻击范围（键是 6 位 unitId）。"""
+    """``unit_info.php`` 里的一条角色资料（键是 6 位 unitId）。"""
 
     role: int = 0      # 职能（1 攻击型 … 8 干扰型）
     talent: int = 0    # 属性（1 火 … 5 暗）
     width: int = 0     # searchAreaWidth，越大越靠后
+    name: str = ""
 
 
 def unit_info_path() -> Path:
@@ -87,9 +88,10 @@ def _info_from_payload(raw) -> dict[int, UnitInfo]:
         role = _as_int(value.get("role")) or 0
         talent = _as_int(value.get("talent")) or 0
         width = _as_int(value.get("search_area_width")) or 0
-        if not (role or talent or width):
+        name = str(value.get("name") or "").strip()
+        if not (role or talent or width or name):
             continue
-        result[unit] = UnitInfo(role, talent, width)
+        result[unit] = UnitInfo(role, talent, width, name)
     return result
 
 
@@ -144,6 +146,7 @@ def load_unit_info(
                 "role": entry.role,
                 "talent": entry.talent,
                 "search_area_width": entry.width,
+                "name": entry.name,
             }
             for unit, entry in sorted(fetched.items())
         }
@@ -240,8 +243,8 @@ def unit_width(unit_id: int) -> int | None:
 @dataclass(frozen=True, slots=True)
 class Character:
     unit_id: int
-    name: str          # chara_name 里的中文全名
-    nickname: str      # 常见简称（UnitNickNameDic 优先，其次 nickname.json）
+    name: str          # unit_info.php 里的名字
+    nickname: str      # Datas 里的常见简称
     base_id: int       # unitId // 100
     role: int = 0      # 职能（1 攻击型 … 8 干扰型）
     talent: int = 0    # 属性（1 火 … 5 暗）
@@ -267,8 +270,8 @@ class Character:
 class DataBook:
     """一个摸轴器安装目录里的角色资料（名字 / 图标）。"""
 
-    def __init__(self, datas_dir: Path, info: dict[int, UnitInfo] | None = None):
-        self.datas_dir = Path(datas_dir)
+    def __init__(self, datas_dir: Path | None, info: dict[int, UnitInfo] | None = None):
+        self.datas_dir = Path(datas_dir) if datas_dir is not None else None
         self.info: dict[int, UnitInfo] = dict(info or {})
         self._names: dict[int, str] = {}
         self._nicknames: dict[int, str] = {}
@@ -278,6 +281,8 @@ class DataBook:
 
     # ---------------------------------------------------------------- 读取
     def _load(self) -> None:
+        if self.datas_dir is None:
+            return
         raw_names = _load_json(self.datas_dir / "chara_name.json", {})
         if isinstance(raw_names, dict):
             for key, value in raw_names.items():
@@ -292,12 +297,6 @@ class DataBook:
                 unit = _as_int(key)
                 if unit is not None and isinstance(value, str) and value.strip():
                     self._nicknames[unit] = value.strip()
-        plain = _load_json(self.datas_dir / "nickname.json", {})
-        if isinstance(plain, dict):
-            for key, value in plain.items():
-                unit = _as_int(key)
-                if unit is not None and isinstance(value, str) and value.strip():
-                    self._nicknames.setdefault(unit, value.strip())
         enemies = _load_json(self.datas_dir / "GuildEnemyDatas.json", {})
         if isinstance(enemies, dict):
             for group in enemies.get("enemyIds") or []:
@@ -309,32 +308,36 @@ class DataBook:
         base = int(unit_id) // 100
         return self._names.get(base) or f"角色{base}"
 
+    def unit_info_name(self, unit_id: int) -> str:
+        base = int(unit_id) // 100
+        entry = _info_for(self.info, unit_id)
+        return (entry.name if entry else "") or f"角色{base}"
+
     def nickname(self, unit_id: int) -> str:
         return self._nicknames.get(int(unit_id), "")
 
     def label(self, unit_id: int) -> str:
-        return self.nickname(unit_id) or self.name(unit_id)
+        return self.nickname(unit_id) or self.unit_info_name(unit_id)
 
     @property
     def enemies(self) -> list[int]:
         return list(self._enemies)
 
     def characters(self) -> list[Character]:
-        """所有能查到的 6 位 unitId（按角色号排序，只保留 19 万以下且有职能 / 属性的）。"""
+        """从 unit_info.php 枚举角色，只保留 19 万以下且职能 / 属性齐全的记录。"""
         if self._characters is None:
             ids = {
-                unit
-                for unit in self._nicknames
-                if 0 < unit < UNIT_LIMIT and self.role_of(unit) and self.talent_of(unit)
+                unit for unit, entry in self.info.items()
+                if 0 < unit < UNIT_LIMIT and entry.role and entry.talent
             }
-            for unit in ids.copy():
-                # 只有简称、连全名都查不到的角色留着也没用（显示成「角色1099」那种）
-                if not self.nickname(unit) and self.name(unit) == f"角色{unit // 100}":
-                    ids.discard(unit)
+            ids = {
+                unit for unit in ids
+                if self.nickname(unit) or self.unit_info_name(unit) != f"角色{unit // 100}"
+            }
             self._characters = [
                 Character(
                     unit,
-                    self.name(unit),
+                    self.unit_info_name(unit),
                     self.nickname(unit),
                     unit // 100,
                     self.role_of(unit),
@@ -411,7 +414,7 @@ def _as_int(value: object) -> int | None:
 
 
 def open_book(target: Path | None, *, info: dict[int, UnitInfo] | None = None) -> DataBook | None:
-    """``target`` 可以是摸轴器目录、``*_Data`` 或 ``Datas``；找不到就返回 None。"""
+    """从 unit_info.php 资料建角色表，Datas 目录可选，用于补充简称和 Boss 名单。"""
     if target is None:
         return None
     datas = locate_datas(Path(target))

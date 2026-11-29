@@ -780,6 +780,8 @@ CYCLE_PARAMS = (
     Param("depth", "搜索层数", "允许连续改动几步，每层重新读取事件。0 只执行精调。", "int", 4, 0, 100),
     Param("width", "保留分支", "每层保留多少种循环继续探索。", "int", 4, low=1),
     Param("candidates", "每支候选", "每支的基础候选预算。最高轴另试跨窗、联动及组合。", "int", 64, 4, 1024),
+    Param("sweep_step", "全区间扫描步长", "精调每轮后逐刀扫描相邻实放 UB 之间的合法帧。0 关闭，推荐 2。", "int", 0, 0, 120),
+    Param("lock_until", "锁定前缀截止帧", "截止帧及之前完全保留原轴。0 不锁定。", "int", 0, 0, 5399),
 )
 register(ModeSpec(
     key=CYCLE, label="循环搜索", description="按实际充能、跳伤和动作循环增删 UB，保留多步联动分支。",
@@ -791,6 +793,8 @@ register(ModeSpec(
         f"连续搜索 {s.depth} 层，每层保留 {s.width} 个分支，每支基础候选 {s.candidates} 条，最高轴加测联动。"
         if s.depth else f"仅执行精调，精调候选预算 {s.candidates}。",
         f"精调持平轮数 {s.polish_stalls}，配对复测种子数 {s.review_seeds}。",
+        f"全区间逐刀扫描步长 {s.sweep_step} 帧。" if s.sweep_step else "全区间逐刀扫描已关闭。",
+        f"锁定原轴至第 {s.lock_until} 帧。" if s.lock_until else "未锁定原轴前缀。",
         *([f"成品容错复测半径 {s.timing_radius} 帧。"] if s.timing_radius else []),
     ],
 ))

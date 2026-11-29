@@ -36,6 +36,7 @@ from tkinter import font as tkfont
 
 from . import __version__
 from . import modes as mode_registry
+from .battle_budget import batch_battles, roster_battles, roster_team_battles, search_battles
 from .client import DEFAULT_CALC_STATS
 from .character_grid import CharacterGrid
 from .frames import build_targets, text
@@ -46,6 +47,7 @@ from .ga.settings import GaSettings
 from .job import DECISION_TEXT, JobSettings
 from .modes import FrameSettings
 from .report import CONFIG, STATE, read_json, timestamp_dir
+from .roster_batch import BATCH_MODE, RosterBatchSession
 from .savefile import SaveFile, read_save
 from .search import SearchSettings, ThresholdMode
 from .server import (
@@ -140,6 +142,7 @@ def _icon_dir_text() -> str:
 CHECK_ON, CHECK_OFF = "√", "□"
 TITLE = "PcrTimelineTester"
 GEOMETRY_HINT = (1040, 620)
+APP_ICON_PATH = Path(__file__).with_name("app-icon.png")
 
 # 工作区、面板和输入区使用不同明度，口径相同的颜色也用于非 ttk 控件。
 @dataclasses.dataclass(frozen=True)
@@ -186,7 +189,28 @@ LIGHT = Palette(
     check_empty="#fafaff", primary="#7145ad", primary_ink="#ffffff",
 )
 
-MODES = mode_registry.labels()
+AUTO_RUN = "auto-run"
+AUTO_RUN_MODES = (mode_registry.GA, mode_registry.FRAME, mode_registry.CYCLE, mode_registry.ANNEAL)
+DEFAULT_AUTO_SEQUENCE = (mode_registry.GA, mode_registry.FRAME, mode_registry.CYCLE,
+                         mode_registry.FRAME, mode_registry.ANNEAL, mode_registry.FRAME)
+MODES = (*mode_registry.labels(), (AUTO_RUN, "挂机模式"))
+
+
+@dataclasses.dataclass
+class AutoRun:
+    directory: Path
+    sequence: tuple[tuple[str, object], ...]
+    rounds: int | None
+    step: int = 0
+    stopping: bool = False
+    closing: bool = False
+
+    @property
+    def stage(self) -> str:
+        round_index, index = divmod(self.step, len(self.sequence))
+        mode = self.sequence[index][0]
+        round_text = f"{round_index + 1}/{self.rounds}" if self.rounds is not None else str(round_index + 1)
+        return f"第 {round_text} 轮 · {index + 1}/{len(self.sequence)} · {mode_registry.get(mode).label}"
 
 UB_TYPE_LABELS = {
     SemanUBType.SERIES_1: "单段 UB（SERIES_1）",
@@ -416,6 +440,12 @@ def _control_styles(root, style, colors):
     style.map("TCheckbutton", background=[("!disabled", colors.panel), ("disabled", colors.panel)],
               foreground=[("disabled", disabled), ("focus", colors.violet), ("active", colors.violet)])
 
+    style.layout("BatchMode.TRadiobutton", [("Radiobutton.padding", {"sticky": "nswe", "children": [
+        ("Radiobutton.indicator", {"side": "left", "sticky": ""}),
+        ("Radiobutton.label", {"side": "left", "sticky": "w"}),
+    ]})])
+    style.map("BatchMode.TRadiobutton", foreground=[("disabled", disabled), ("focus", colors.violet)])
+
     style.layout("TNotebook.Tab", [("Workspace.tab", {"sticky": "nswe", "children": [
         ("Notebook.padding", {"sticky": "nswe", "children": [("Notebook.label", {"sticky": ""})]}),
     ]})])
@@ -516,13 +546,20 @@ class App(ttk.Frame):
         self.columnconfigure(0, weight=1)
 
         self.save: SaveFile | None = None
-        self.session: TuneSession | None = None
+        self.session: TuneSession | RosterBatchSession | None = None
+        self.auto_run: AutoRun | None = None
         self.worker: threading.Thread | None = None
         self.events: queue.Queue = queue.Queue()
         self.log_events: queue.Queue[str] = queue.Queue()
         self.roster_results: list[dict] = []
         self.roster_source = None
         self.roster_result_settings = None
+        self.roster_run_root = None
+        self.roster_checked: set[int] = set()
+        self._batch_window = None
+        self._batch_closing = False
+        self._batch_close_on_finish = False
+        self._probe_running = False
         self.shown_team: tuple[int, ...] = ()
         self._probe_team: tuple | None = None
         self.targets: list = []
@@ -581,6 +618,9 @@ class App(ttk.Frame):
         self.verify_var = tk.BooleanVar(value=True)
         self.only_checked_var = tk.BooleanVar(value=False)
         self.mode_var = tk.StringVar(value=dict(MODES)["frame"])
+        self.auto_sequence = list(DEFAULT_AUTO_SEQUENCE)
+        self.auto_rounds_var = tk.StringVar(value="1")
+        self.auto_infinite_var = tk.BooleanVar(value=False)
         self.ub_type_var = tk.StringVar(value=UB_TYPE_LABELS[SemanUBType.SERIES_1])
         self.skill_type_var = tk.StringVar(value=SKILL_TYPE_LABELS[SemanSkillType.SERIES_1])
         self.sequence_type_var = tk.StringVar(value=SEQUENCE_TYPE_LABELS[SemanSequenceType.LANES])
@@ -790,6 +830,7 @@ class App(ttk.Frame):
         self._build_anneal(self.tab_anneal)
         self._build_roster(self.tab_roster)
         self._build_zero(self.mode_pages[mode_registry.ZERO])
+        self._build_auto_run(self.mode_pages[AUTO_RUN])
         for tab in (self.tab_shared, *self.mode_pages.values()):
             notes = [w for w in tab.winfo_children() if isinstance(w, ttk.Label)
                      and w.cget("style") == "Muted.TLabel"]
@@ -803,6 +844,83 @@ class App(ttk.Frame):
                         label.configure(wraplength=width)
             tab.bind("<Configure>", wrap_notes)
         self.master.bind("<MouseWheel>", self._scroll_settings, add="+")
+
+    def _build_auto_run(self, tab: ttk.Frame) -> None:
+        tab.columnconfigure(0, weight=1)
+        choices = {mode_registry.get(mode).label: mode for mode in AUTO_RUN_MODES}
+        add_bar = ttk.Frame(tab)
+        add_bar.grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 6))
+        picker = ttk.Combobox(add_bar, values=list(choices), state="readonly", width=13)
+        picker.current(0)
+        picker.pack(side="left", fill="x", expand=True)
+        table = ttk.Frame(tab)
+        table.grid(row=1, column=0, columnspan=4, sticky="ew")
+        self.auto_sequence_tree = tree = ttk.Treeview(table, columns=("order", "mode"), show="headings",
+                                                     height=7, selectmode="browse")
+        tree.heading("order", text="顺序")
+        tree.column("order", width=62, stretch=False, anchor="center")
+        tree.heading("mode", text="搜索模式")
+        tree.column("mode", width=140)
+        tree.pack(side="left", fill="x", expand=True)
+        scroll = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
+        scroll.pack(side="right", fill="y")
+        tree.configure(yscrollcommand=scroll.set)
+
+        def edit(*, add=False, move=0):
+            selection = tree.selection()
+            if self.auto_run is not None or (not add and not selection):
+                return
+            if add:
+                index = len(self.auto_sequence)
+                self.auto_sequence.append(choices[picker.get()])
+            else:
+                index = tree.index(selection[0])
+                if move and not 0 <= index + move < len(self.auto_sequence):
+                    return
+                mode = self.auto_sequence.pop(index)
+                if move:
+                    index += move
+                    self.auto_sequence.insert(index, mode)
+            self._render_auto_sequence(min(index, len(self.auto_sequence) - 1))
+
+        add = ttk.Button(add_bar, text="添加", command=lambda: edit(add=True))
+        add.pack(side="left", padx=(6, 0))
+        bar = ttk.Frame(tab)
+        bar.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        self.auto_sequence_controls = [add]
+        for label, move in (("上移", -1), ("下移", 1), ("删除", 0)):
+            button = ttk.Button(bar, text=label, command=lambda offset=move: edit(move=offset))
+            button.pack(side="left", padx=(0, 6))
+            self.auto_sequence_controls.append(button)
+        rounds = ttk.Frame(tab)
+        rounds.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+        ttk.Label(rounds, text="循环轮数").pack(side="left")
+        self.auto_rounds_entry = ttk.Entry(rounds, textvariable=self.auto_rounds_var, width=7)
+        self.auto_rounds_entry.pack(side="left", padx=(6, 12))
+        infinite = ttk.Checkbutton(rounds, text="无限循环", variable=self.auto_infinite_var)
+        infinite.pack(side="left")
+        self.auto_sequence_controls.append(infinite)
+        self.auto_sequence_picker = picker
+        self.auto_infinite_var.trace_add("write", self._sync_auto_controls)
+        self._render_auto_sequence(0)
+
+    def _sync_auto_controls(self, *_):
+        running = self.auto_run is not None
+        self.auto_sequence_picker.configure(state="disabled" if running else "readonly")
+        for control in self.auto_sequence_controls:
+            control.configure(state="disabled" if running else "normal")
+        self.auto_rounds_entry.configure(state="disabled" if running or self.auto_infinite_var.get() else "normal")
+
+    def _render_auto_sequence(self, selection: int = -1) -> None:
+        tree = self.auto_sequence_tree
+        tree.delete(*tree.get_children())
+        for index, mode in enumerate(self.auto_sequence):
+            tree.insert("", "end", iid=str(index), values=(index + 1, mode_registry.get(mode).label))
+        if 0 <= selection < len(self.auto_sequence):
+            row = str(selection)
+            tree.selection_set(row)
+            tree.focus(row)
+            tree.see(row)
 
     def _scrollable_settings(self, tab):
         tab.columnconfigure(0, weight=1)
@@ -1239,13 +1357,17 @@ class App(ttk.Frame):
     def _roster_groups(self) -> list:
         return list(self.roster_groups)
 
-    def _center_window(self, window: tk.Misc, *, parent: tk.Misc | None = None) -> None:
+    def _center_window(
+        self, window: tk.Misc, *, parent: tk.Misc | None = None, size: tuple[int, int] | None = None,
+    ) -> None:
         """把子窗口摆到主窗口正中间（Tk 默认放左上角）。"""
         anchor = parent if parent is not None else self.master
         try:
             window.update_idletasks()
-            width = max(int(window.winfo_reqwidth()), int(window.winfo_width()))
-            height = max(int(window.winfo_reqheight()), int(window.winfo_height()))
+            width, height = size or (
+                max(window.winfo_reqwidth(), window.winfo_width()),
+                max(window.winfo_reqheight(), window.winfo_height()),
+            )
             left = int(anchor.winfo_rootx()) + (int(anchor.winfo_width()) - width) // 2
             top = int(anchor.winfo_rooty()) + (int(anchor.winfo_height()) - height) // 2
         except tk.TclError:
@@ -1316,7 +1438,7 @@ class App(ttk.Frame):
         names = {character.unit_id: character.label for character in book.characters()}
         members = list(group.members if group else ())
 
-        window = tk.Toplevel(self)
+        window = _dialog_window(self)
         window.title("分组" if group is None else f"分组 {group.name}")
         window.transient(self.master)
         window.columnconfigure(1, weight=1)
@@ -1391,7 +1513,7 @@ class App(ttk.Frame):
         return raw if isinstance(raw, dict) else {}
 
     def _preset_dialog(self, title: str, choices: list[str] | None = None) -> str | None:
-        window = tk.Toplevel(self)
+        window = _dialog_window(self)
         window.withdraw()
         window.title(title)
         window.transient(self.master)
@@ -1501,7 +1623,7 @@ class App(ttk.Frame):
         book = self.roster_book
         chosen = {int(unit) for unit in initial}
         picked: list[int] | None = None
-        window = tk.Toplevel(self)
+        window = _dialog_window(self)
         window.title(title)
         window.transient(self.master)
         window.columnconfigure(0, weight=1)
@@ -1606,18 +1728,27 @@ class App(ttk.Frame):
         self._icon_refresh.discard(canvas.icons_changed)
         return picked
 
-    def show_roster_results(self) -> None:
-        """列出伤害最高的 100 支队伍，可以挑一支再打一遍 32 种组合。"""
-        if not self.roster_results:
+    def show_roster_results(self, batch: RosterBatchSession | None = None) -> None:
+        """查看单队详情，或勾选多支固定队伍再次搜索。"""
+        previous = getattr(self, "_probe_window", None)
+        if previous is not None and previous.winfo_exists():
+            if batch is None:
+                previous.lift()
+                return
+            previous.destroy()
+        if not self.roster_results and batch is None:
             self._notice("还没有结果：先跑一次阵容搜索。")
             return
-        window = tk.Toplevel(self.master)
+        window = _dialog_window(self.master)
+        window.withdraw()
         window.title("阵容结果（前 100 支）")
-        window.geometry("900x570")
-        self._center_window(window, parent=self.master)
-        def result_table(columns, height):
+        window.columnconfigure(0, weight=1)
+        window.rowconfigure(1, weight=3, minsize=100)
+        window.rowconfigure(2, weight=2, minsize=80)
+
+        def result_table(columns, height, row):
             holder = ttk.Frame(window)
-            holder.pack(fill="both", expand=True, padx=8, pady=4)
+            holder.grid(row=row, column=0, sticky="nsew", padx=8, pady=4)
             holder.columnconfigure(0, weight=1)
             holder.rowconfigure(0, weight=1)
             table = ttk.Treeview(holder, columns=columns, show="headings", height=height)
@@ -1650,13 +1781,16 @@ class App(ttk.Frame):
             table.bind("<B1-Motion>", lambda event: table.after_idle(align), add="+")
             return table
 
-        tree = result_table(("rank", "team", "operation", "damage", "gear"), 12)
-        result_save = self.roster_source or self.save
-        result_settings = self.roster_result_settings
+        tree = result_table(("check", "rank", "team", "operation", "damage", "gear"), 12, row=1)
+        tree.configure(selectmode="browse")
+        self._roster_result_tree = tree
+        result_save = batch.save if batch else self.roster_source or self.save
+        result_settings = batch.settings if batch else self.roster_result_settings
         clan = result_save is not None and result_save.is_clan_battle
         gear_label = "会战 EX 星级" if clan else "EX 饰品"
         clan_locks = result_settings.clan_ex_locks if clan and result_settings else ()
         for key, text, width, anchor in (
+            ("check", "勾选", 52, "center"),
             ("rank", "#", 46, "center"),
             ("team", "队伍", 320, "w"),
             ("operation", "操作", 330, "w"),
@@ -1667,39 +1801,67 @@ class App(ttk.Frame):
             tree.column(key, width=width, stretch=False, anchor=anchor)
         from .roster import accessory_text, lineup_combo, lineup_names, lineup_text
 
-        names = self._roster_names()
-        results = sorted(self.roster_results, key=lambda row: -int(row["damage"]))
-        for rank, item in enumerate(results, start=1):
-            stages = item.get("teams") or []
-            if stages:
-                text = "；".join(
-                    f"第 {index} 队 {lineup_names(stage.get('team') or [], names)}"
-                    for index, stage in enumerate(stages, start=1)
-                )
-                operation = " → ".join(
-                    lineup_combo(stage.get("team") or [], stage.get("toggles") or ())
-                    for stage in stages
-                )
-                gear = "；".join(
-                    accessory_text(stage.get("team") or [], stage.get("accessories") or (),
-                                   names, clan_ex_locks=clan_locks)
-                    for stage in stages
-                )
-                tree.insert("", "end", values=(rank, text, operation,
-                                                f"{int(item.get('damage') or 0):,}", gear))
-                continue
-            members = item.get("team") or []
-            flags = item.get("toggles") or []
-            text = lineup_names(members, names)
-            operation = lineup_text(members, flags, names)
-            tree.insert(
-                "",
-                "end",
-                values=(rank, text, operation, f"{int(item.get('damage') or 0):,}",
-                        accessory_text(members, item.get("accessories"), names, clan_ex_locks=clan_locks)),
-            )
+        names = {**(batch.names if batch else result_save.names if result_save else {}), **self._roster_names()}
+        results = sorted(self.roster_results, key=lambda row: -row["damage"])
+        if self.roster_book is not None:
+            names.update({unit: self.roster_book.label(unit) for item in results for unit in item["team"]})
+        batch_enabled = bool(result_save and result_settings and result_settings.chain_teams == 1)
+        checked = self.roster_checked if batch_enabled else set()
+        checked.intersection_update(range(1, len(results) + 1))
 
-        detail = result_table(("combo", "damage", "frames", "result", "gear"), 7)
+        def render_results():
+            tree.delete(*tree.get_children())
+            results[:] = sorted(self.roster_results, key=lambda row: -row["damage"])
+            for rank, item in enumerate(results, start=1):
+                stages = item.get("teams") or []
+                if stages:
+                    text = "；".join(
+                        f"第 {index} 队 {lineup_names(stage.get('team') or [], names)}"
+                        for index, stage in enumerate(stages, start=1)
+                    )
+                    operation = " → ".join(
+                        lineup_combo(stage.get("team") or [], stage.get("toggles") or ())
+                        for stage in stages
+                    )
+                    gear = "；".join(
+                        accessory_text(stage.get("team") or [], stage.get("accessories") or (),
+                                       names, clan_ex_locks=clan_locks)
+                        for stage in stages
+                    )
+                    tree.insert("", "end", iid=str(rank), values=("", rank, text, operation,
+                                                    f"{int(item.get('damage') or 0):,}", gear))
+                    continue
+                members = item.get("team") or []
+                flags = item.get("toggles") or []
+                text = lineup_names(members, names)
+                operation = {mode_registry.GA: "语义轴", mode_registry.CYCLE: "帧轴"}.get(item.get("search"))
+                if operation is None:
+                    operation = lineup_text(members, flags, names)
+                tree.insert(
+                    "",
+                    "end",
+                    iid=str(rank),
+                    values=("✓" if rank in checked else "□", rank, text, operation, f"{int(item.get('damage') or 0):,}",
+                            accessory_text(members, item.get("accessories"), names,
+                                           clan_ex_locks=item.get("clan_ex_locks", clan_locks))),
+                )
+
+        render_results()
+
+        detail = result_table(("combo", "damage", "frames", "result", "gear"), 7, row=2)
+        batch_table = result_table(("rank", "team", "progress", "damage", "status"), 7, row=2)
+        for key, label, width, anchor in (
+            ("rank", "原排名", 62, "center"), ("team", "队伍", 320, "w"),
+            ("progress", "进度", 150, "center"), ("damage", "当前伤害", 135, "e"),
+            ("status", "状态", 250, "w"),
+        ):
+            batch_table.heading(key, text=label)
+            batch_table.column(key, width=width, stretch=False, anchor=anchor)
+        batch_table.master.grid_remove()
+
+        def show_detail():
+            batch_table.master.grid_remove()
+            detail.master.grid()
         for key, text, width in (
             ("combo", "组合", 140),
             ("damage", "伤害", 140),
@@ -1711,6 +1873,9 @@ class App(ttk.Frame):
             detail.column(key, width=width, stretch=False, anchor="w")
 
         def probe() -> None:
+            if self.session is not None or self._probe_running:
+                self._notice("请等当前搜索完成。")
+                return
             selection = tree.selection()
             if not selection:
                 self._notice("先在列表里选一支队伍。")
@@ -1719,6 +1884,7 @@ class App(ttk.Frame):
             item = results[index]
             stages = item.get("teams") or []
             if stages:
+                show_detail()
                 for row in detail.get_children():
                     detail.delete(row)
                 for stage_index, stage in enumerate(stages, start=1):
@@ -1733,9 +1899,6 @@ class App(ttk.Frame):
                     ))
                 return
             team = tuple(int(unit) for unit in (item.get("team") or []))
-            if self.session is not None:
-                self._notice("等这次跑完再看。")
-                return
             # Tk 变量只能在主线程读：worker 里碰界面变量会抛
             # RuntimeError: main thread is not in main loop（以前「点了一行日志就没反应」就是这个）
             try:
@@ -1750,9 +1913,12 @@ class App(ttk.Frame):
             except Exception as exc:  # noqa: BLE001 - report to the UI
                 self._report_error(f"试这队失败：\n{exc}")
                 return
+            count = roster_team_battles(save, settings, team)
+            if not self._confirm_battle_budget(count, parent=window):
+                return
             self._probe_team = team
-            from .roster import accessory_options
-            count = 32 * math.prod(map(len, accessory_options(settings, team, save.is_clan_battle)))
+            self._probe_running = True
+            show_detail()
             self.status_var.set(f"正在试这队：{shown}（{count} 种配装与操作组合）")
             self._append_log(f"试这队 {count} 种配装与操作组合：{shown}")
 
@@ -1777,11 +1943,75 @@ class App(ttk.Frame):
             threading.Thread(target=work, daemon=True).start()
 
         bar = ttk.Frame(window, padding=(8, 0, 8, 8))
-        bar.pack(fill="x")
-        ttk.Button(bar, text="试这队 32 种组合", command=probe).pack(side="left")
-        ttk.Button(bar, text="关窗", command=window.destroy).pack(side="right")
+        bar.grid(row=3, column=0, sticky="ew")
+        batch_button = None
+        if batch_enabled:
+            count = ttk.Label(bar, width=14)
+
+            def update_checks():
+                for row in tree.get_children():
+                    tree.set(row, "check", "✓" if int(row) in checked else "□")
+                count.configure(text=f"已勾选 {len(checked)} 支")
+                batch_button.configure(state="normal" if checked else "disabled")
+
+            def select_first(number):
+                checked.clear()
+                checked.update(range(1, min(number, len(results)) + 1))
+                update_checks()
+
+            def toggle(event):
+                if tree.instate(["disabled"]):
+                    return "break"
+                if event.type == tk.EventType.ButtonPress:
+                    if tree.identify_region(event.x, event.y) != "cell" or tree.identify_column(event.x) != "#1":
+                        return
+                    row = tree.identify_row(event.y)
+                else:
+                    row = tree.focus()
+                if row:
+                    rank = int(row)
+                    if rank in checked:
+                        checked.remove(rank)
+                    else:
+                        checked.add(rank)
+                    tree.focus(row)
+                    tree.selection_set(row)
+                    tree.focus_set()
+                    update_checks()
+                    return "break"
+
+            for label, number in (("全选", len(results)), ("前 10", 10), ("前 20", 20), ("前 50", 50), ("清空", 0)):
+                ttk.Button(bar, text=label, width=5, command=lambda n=number: select_first(n)).pack(side="left", padx=(0, 4))
+            count.pack(side="left", padx=8)
+            batch_button = ttk.Button(bar, text="批量搜索…")
+            batch_button.configure(command=lambda: self._batch_search_dialog(
+                window, result_save, self.roster_result_settings,
+                [dict(results[rank - 1], rank=rank) for rank in sorted(checked)], names,
+            ))
+            tree.bind("<ButtonPress-1>", toggle, add="+")
+            tree.bind("<space>", toggle)
+            update_checks()
+        probe_button = ttk.Button(bar, text="试这队 32 种组合", command=probe)
+        close_button = ttk.Button(bar, text="关窗", command=window.destroy)
+        stop_button = ttk.Button(bar, text="停止", command=self.stop)
+        close_button.pack(side="right")
+        if batch_enabled:
+            batch_button.pack(side="right", padx=(0, 6))
+        probe_button.pack(side="right", padx=(0, 6))
+        window.protocol("WM_DELETE_WINDOW", window.destroy)
+
+        window.update_idletasks()
+        width = min(window.winfo_reqwidth(), window.winfo_screenwidth() - 32)
+        height = min(window.winfo_reqheight(), window.winfo_screenheight() - 90)
+        min_width = bar.winfo_reqwidth()
+        min_height = bar.winfo_reqheight()
+        min_height += sum(window.rowconfigure(row)["minsize"] for row in (1, 2))
+        window.minsize(min(width, min_width), min(height, min_height))
+        self._center_window(window, parent=self.master, size=(width, height))
 
         def fill(rows) -> None:
+            if not window.winfo_exists():
+                return
             detail.delete(*detail.get_children())
             from .client import result_name
             from .roster import lineup_combo
@@ -1803,6 +2033,255 @@ class App(ttk.Frame):
 
         self._probe_fill = fill
         self._probe_window = window
+        self._roster_result_detail = detail
+        self._batch_tree = batch_table
+        self._roster_probe_button = probe_button
+        self._roster_batch_button = batch_button
+        self._roster_close_button = close_button
+        self._roster_result_bar = bar
+        self._batch_stop = stop_button
+        self._restore_roster_checks = update_checks if batch_enabled else None
+        self._render_roster_results = render_results
+        window.deiconify()
+        return window
+
+    def _batch_search_dialog(self, parent, save, settings, selected, names) -> None:
+        from .roster import ACCESSORIES, lineup_order
+
+        if self.session is not None or self._probe_running:
+            self._notice("请等当前搜索完成。")
+            return
+        if not selected:
+            self._notice("请先勾选至少一支队伍。")
+            return
+        units = lineup_order(tuple(dict.fromkeys(unit for row in selected for unit in row["team"])))
+        window = _dialog_window(parent)
+        window.title("批量搜索")
+        window.transient(parent)
+        frame = ttk.Frame(window, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=f"已选择 {len(selected)} 支固定队伍").pack(anchor="w")
+        mode = tk.StringVar(window, value=mode_registry.ROSTER)
+        mode_frame = ttk.LabelFrame(frame, text="搜索模式", padding=8)
+        mode_frame.pack(fill="x", pady=(8, 4))
+        for key, label in ((mode_registry.ROSTER, "阵容重搜"), (mode_registry.GA, "语义 GA"),
+                           (mode_registry.CYCLE, "循环搜索")):
+            ttk.Radiobutton(mode_frame, text=label, value=key, variable=mode,
+                            style="BatchMode.TRadiobutton").pack(side="left", padx=(0, 10))
+        ttk.Label(frame, text="语义 GA 和循环搜索使用各自的默认参数。", style="Muted.TLabel").pack(anchor="w")
+        roster_options = ttk.Frame(frame)
+        roster_options.pack(fill="x")
+        every_combo = tk.BooleanVar(window, value=settings.every_combo)
+        ttk.Checkbutton(roster_options, text="每队试 32 种 AUTO/SET", variable=every_combo).pack(anchor="w", pady=6)
+        ttk.Label(roster_options, text="取消勾选时仅测试全 SET。", style="Muted.TLabel").pack(anchor="w")
+        choices = {kind: tk.BooleanVar(window, value=kind in (settings.accessories or ("攻击",)))
+                   for kind in ACCESSORIES} if not save.is_clan_battle else {}
+        locks = dict(settings.clan_ex_locks if save.is_clan_battle else settings.accessory_locks)
+        draft = {unit: locks[unit] for unit in units if unit in locks}
+
+        def change_ex():
+            def save_locks(edited):
+                draft.clear()
+                draft.update(edited)
+
+            if save.is_clan_battle:
+                self._edit_clan_ex(window, units, names, draft, save_locks)
+            else:
+                self._edit_accessory_locks(window, units, names, choices, draft, save_locks)
+
+        ex_bar = ttk.Frame(roster_options)
+        ex_bar.pack(fill="x", pady=6)
+        for kind, variable in choices.items():
+            ttk.Checkbutton(ex_bar, text=kind, variable=variable).pack(side="left", padx=(0, 8))
+        ttk.Button(ex_bar, text="会战 EX 星级…" if save.is_clan_battle else "角色饰品锁定…",
+                   command=change_ex).pack(side="left")
+
+        def update_mode(*_):
+            state = "normal" if mode.get() == mode_registry.ROSTER else "disabled"
+            for widget in roster_options.winfo_children():
+                if isinstance(widget, ttk.Checkbutton):
+                    widget.configure(state=state)
+            for widget in ex_bar.winfo_children():
+                widget.configure(state=state)
+
+        mode.trace_add("write", update_mode)
+        update_mode()
+
+        def start_batch():
+            gear = ({"clan_ex_locks": draft} if save.is_clan_battle else
+                    {"accessories": tuple(kind for kind, var in choices.items() if var.get()),
+                     "accessory_locks": draft})
+            selected_mode = mode.get()
+            updated = (settings.with_changes(every_combo=every_combo.get(), **gear)
+                       if selected_mode == mode_registry.ROSTER else settings)
+            if self._start_roster_batch(save, updated, selected_mode, selected, names, parent, window):
+                window.destroy()
+
+        actions = ttk.Frame(frame)
+        actions.pack(fill="x", pady=(8, 0))
+        ttk.Button(actions, text="取消", command=window.destroy).pack(side="right")
+        ttk.Button(actions, text="开始批量搜索", command=start_batch).pack(side="right", padx=6)
+        self._center_window(window, parent=parent)
+        window.grab_set()
+
+    def _start_roster_batch(self, save, settings, mode, selected, names, result_window, options_window) -> bool:
+        if self.session is not None or self._probe_running:
+            self._notice("请等当前搜索完成。")
+            return False
+        if not selected:
+            self._notice("请先勾选至少一支队伍。")
+            return False
+        battles = batch_battles(save, settings, mode, selected)
+        if not self._confirm_battle_budget(battles, parent=options_window):
+            return False
+        try:
+            self._prepare_server()
+            settings = settings.with_changes(endpoint=endpoint_for(self._port()))
+            root = self.roster_run_root or save.path.parent / "runs" / save.path.stem
+            folder = timestamp_dir(root, "批量阵容")
+            session = RosterBatchSession(save, settings, mode, selected, names, folder, log=self._log)
+        except (ValueError, OSError) as exc:
+            self._report_error(f"无法开始批量搜索：{exc}")
+            return False
+        self._launch_roster_batch(session, result_window)
+        return True
+
+    def _launch_roster_batch(self, session: RosterBatchSession, window) -> None:
+        self._check_server_archive()
+        self.session = session
+        self.last_run_dir = session.run_dir
+        self._open_log_file(session.run_dir / "log.txt")
+        self._append_log(f"{session.label}，运行目录 {session.run_dir}")
+        self.output.select(self.log_tab)
+        self._set_running(True)
+        window.title(f"阵容结果（{session.label}）")
+        self._batch_window = window
+        self._roster_result_detail.master.grid_remove()
+        self._batch_tree.master.grid()
+        self._batch_tree.xview_moveto(0)
+        self._batch_tree.yview_moveto(0)
+        self._batch_tree.delete(*self._batch_tree.get_children())
+        self._batch_controls = []
+        for control in self._roster_result_bar.winfo_children():
+            if isinstance(control, (ttk.Button, ttk.Label)) and control not in (
+                self._roster_close_button, self._batch_stop,
+            ):
+                self._batch_controls.append(control)
+                control.configure(state="disabled")
+        self._roster_result_tree.state(["disabled"])
+        self._batch_stop.configure(state="normal")
+        self._batch_stop.pack(side="right", padx=(0, 6), before=self._roster_close_button)
+        self._roster_close_button.configure(text="停止并关闭", command=self._close_batch_window)
+        window.protocol("WM_DELETE_WINDOW", self._close_batch_window)
+        if sys.platform == "win32":
+            self.master.attributes("-disabled", True)
+        window.grab_set()
+        self._batch_close_on_finish = False
+        self._refresh_batch_progress(session)
+        self.worker = threading.Thread(target=self._run_worker, name="roster-batch", daemon=True)
+        self.worker.start()
+
+    def _refresh_batch_progress(self, session: RosterBatchSession) -> None:
+        from .roster import lineup_names
+
+        rows = session.progress_snapshot()
+        done = sum(row["status"] == "完成" for row in rows)
+        total = len(rows)
+        label = f"{session.label}  {done}/{total} 支完成"
+        if self.session is session and session.cancelled_requested:
+            label += "，正在保存进度"
+        self.status_var.set(label)
+        self.counter_label.configure(text=label)
+        self.progress.configure(maximum=total, value=done)
+        for row in rows:
+            iid = str(row["rank"])
+            completed = row["completed"]
+            budget = row["total"]
+            if completed is None:
+                progress = "—"
+            elif row["status"] == "完成" or completed > budget:
+                progress = f"{completed:,} 场"
+            else:
+                estimate = "约 " if row["estimated"] else ""
+                progress = f"{completed:,} / {estimate}{budget:,} 场"
+            values = (
+                row["rank"],
+                lineup_names(row["team"], session.names),
+                progress,
+                f"{row['damage']:,}" if row["damage"] is not None else "—",
+                row["stage"] if row["status"] == "运行中" else row["status"],
+            )
+            if self._batch_tree.exists(iid):
+                if self._batch_tree.item(iid, "values") != tuple(map(str, values)):
+                    self._batch_tree.item(iid, values=values)
+            else:
+                self._batch_tree.insert("", "end", iid=iid, values=values)
+
+    def _close_batch_window(self) -> None:
+        window = self._batch_window
+        if self.session is not None and not self.session.cancelled_requested:
+            if not messagebox.askyesno(TITLE, "停止批量搜索并关闭结果窗口？", parent=window):
+                return
+        self._batch_close_on_finish = True
+        self.stop()
+
+    def _confirm_battle_budget(self, battles: int, *, parent=None) -> bool:
+        battles = max(0, int(battles))
+        minutes = (battles + 9_999) // 10_000
+        hours, remaining = divmod(minutes, 60)
+        return self._confirm_search(
+            "确认开始搜索",
+            f"预估将进行 {battles:,} 场战斗，按 1 分钟/万次计算，\n"
+            f"预计 {hours} 小时 {remaining} 分，确认是否继续？",
+            parent=parent,
+        )
+
+    def _confirm_search(self, title: str, message: str, *, parent=None, action="开始搜索") -> bool:
+        parent = parent or self.master
+        previous_grab = parent.grab_current()
+        window = _dialog_window(parent)
+        window.withdraw()
+        window.title(title)
+        window.transient(parent)
+        window.resizable(False, False)
+
+        body = ttk.Frame(window, padding=(18, 14, 18, 16))
+        body.pack(fill="both", expand=True)
+        ttk.Label(
+            body,
+            text=message,
+            justify="left",
+            wraplength=round(window.winfo_fpixels("290p")),
+        ).pack(anchor="w")
+
+        confirmed = False
+
+        def finish(accept: bool):
+            nonlocal confirmed
+            confirmed = accept
+            window.destroy()
+            return "break"
+
+        actions = ttk.Frame(body)
+        actions.pack(anchor="e", pady=(16, 0))
+        cancel = ttk.Button(actions, text="取消", command=lambda: finish(False))
+        accept = ttk.Button(actions, text=action, style="Primary.TButton", command=lambda: finish(True))
+        cancel.pack(side="left", padx=(0, 8))
+        accept.pack(side="left")
+        cancel.bind("<Return>", lambda _: finish(False))
+        accept.bind("<Return>", lambda _: finish(True))
+        window.bind("<Escape>", lambda _: finish(False))
+        window.protocol("WM_DELETE_WINDOW", window.destroy)
+
+        self._center_window(window, parent=parent)
+        window.deiconify()
+        window.wait_visibility()
+        window.grab_set()
+        cancel.focus_set()
+        window.wait_window()
+        if previous_grab is not None and previous_grab.winfo_exists() and previous_grab.grab_current() is None:
+            previous_grab.grab_set()
+        return confirmed
 
     def _roster_names(self) -> dict[int, str]:
         names: dict[int, str] = {}
@@ -1943,19 +2422,26 @@ class App(ttk.Frame):
             self._notice("当前没有可设置 EX 的角色。")
             return
         names = self._roster_names()
-        window = tk.Toplevel(self.master)
+        def apply(locks):
+            self.clan_ex_locks = locks
+            self.save_settings()
+
+        self._edit_clan_ex(self.master, units, names, self.clan_ex_locks, apply)
+
+    def _edit_clan_ex(self, parent, units, names, locks, on_save):
+        window = _dialog_window(parent)
         window.title("会战 EX 星级锁定")
-        window.transient(self.master)
+        window.transient(parent)
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill="both", expand=True)
-        labels = [f"{names.get(u, self.save.names.get(u, u))}（{u}）" for u in units]
+        labels = [f"{names.get(u, u)}（{u}）" for u in units]
         selector = ttk.Combobox(frame, values=labels, state="readonly", width=28)
         selector.grid(row=0, column=1, columnspan=3, sticky="ew")
         selector.current(0)
         ttk.Label(frame, text="角色").grid(row=0, column=0, sticky="w")
-        draft = dict(self.clan_ex_locks)
-        locked = tk.BooleanVar()
-        stars = [tk.IntVar() for _ in range(3)]
+        draft = dict(locks)
+        locked = tk.BooleanVar(window)
+        stars = [tk.IntVar(window) for _ in range(3)]
         fields = []
         current = units[0]
 
@@ -1988,15 +2474,13 @@ class App(ttk.Frame):
         ttk.Label(frame, text="-1 不穿戴，0 穿戴零星装备", style="Muted.TLabel").grid(row=4, column=0, columnspan=4, pady=6)
         def apply():
             record()
-            self.clan_ex_locks = draft
-            self.save_settings()
+            on_save(draft)
             window.destroy()
         ttk.Button(frame, text="保存", command=apply).grid(row=5, column=2)
         ttk.Button(frame, text="取消", command=window.destroy).grid(row=5, column=3)
         selector.bind("<<ComboboxSelected>>", select)
         select()
-        self._center_window(window, parent=self.master)
-        window.grab_set()
+        self._show_gear_editor(window, parent)
 
     def _load_accessories(self, config):
         for kind, var in self.accessory_vars.items():
@@ -2024,9 +2508,16 @@ class App(ttk.Frame):
             except ValueError as exc:
                 self._append_log(str(exc))
         names = self._roster_names()
-        window = tk.Toplevel(self.master)
+        def apply(locks):
+            self.accessory_locks = locks
+            self.save_settings()
+
+        self._edit_accessory_locks(self.master, units, names, self.accessory_vars, self.accessory_locks, apply)
+
+    def _edit_accessory_locks(self, parent, units, names, choices, locks, on_save):
+        window = _dialog_window(parent)
         window.title("设置角色饰品")
-        window.transient(self.master)
+        window.transient(parent)
         window.geometry("470x440")
         window.columnconfigure(0, weight=1)
         window.rowconfigure(0, weight=1)
@@ -2042,22 +2533,35 @@ class App(ttk.Frame):
         fields = {}
         for i, unit in enumerate(units):
             ttk.Label(rows, text=names.get(unit, str(unit))).grid(row=i, column=0, sticky="w", padx=5)
-            var = tk.StringVar(value=self.accessory_locks.get(unit, "跟随勾选"))
+            var = tk.StringVar(window, value=locks.get(unit, "跟随勾选"))
             fields[unit] = var
-            for col, kind in enumerate(("跟随勾选", *self.accessory_vars), 1):
+            for col, kind in enumerate(("跟随勾选", *choices), 1):
                 ttk.Radiobutton(rows, text=kind, variable=var, value=kind).grid(row=i, column=col, padx=3)
         def apply():
-            updated = {u: value for u, value in self.accessory_locks.items() if u not in fields}
-            updated.update({u: var.get() for u, var in fields.items() if var.get() in self.accessory_vars})
-            self.accessory_locks = updated
-            self.save_settings()
+            updated = {u: value for u, value in locks.items() if u not in fields}
+            updated.update({u: var.get() for u, var in fields.items() if var.get() in choices})
+            on_save(updated)
             window.destroy()
         bar = ttk.Frame(window, padding=6)
         bar.grid(row=1, column=0, columnspan=2, sticky="e")
         ttk.Button(bar, text="保存", command=apply).pack(side="left")
         ttk.Button(bar, text="取消", command=window.destroy).pack(side="left", padx=6)
-        self._center_window(window, parent=self.master)
+        self._show_gear_editor(window, parent)
+
+    def _show_gear_editor(self, window, parent):
+        previous = parent.grab_current()
+        self._center_window(window, parent=parent)
         window.grab_set()
+        if previous is not None:
+            def restore_grab():
+                if previous.winfo_exists() and previous.grab_current() is None:
+                    previous.grab_set()
+
+            def restore_after_close(event):
+                if event.widget is window:
+                    self.after_idle(restore_grab)
+
+            window.bind("<Destroy>", restore_after_close, add="+")
 
     def _roster_settings(self):
         from .roster import RosterSettings, GroupSpec
@@ -2104,19 +2608,10 @@ class App(ttk.Frame):
         from . import datas
 
         folder = self.calculator_var.get().strip() or "."
-        info = datas.load_unit_info(log=self._append_log)  # 没缓存时在这里抓一次
+        refresh = not getattr(self, "_info_refreshed", False)
+        info = datas.load_unit_info(refresh=refresh, log=self._append_log)
+        self._info_refreshed = True
         book = datas.open_book(Path(folder), info=info)
-        if book is not None and not getattr(self, "_info_refreshed", False):
-            missing = book.units_without_info()
-            if missing:
-                names = "、".join(book.label(unit) for unit in missing[:5])
-                self._append_log(
-                    f"有 {len(missing)} 个角色在缓存的资料里查不到（{names}"
-                    f"{' 等' if len(missing) > 5 else ''}），重新抓一次 unit_info.php …"
-                )
-                info = datas.load_unit_info(refresh=True, log=self._append_log)
-                book = datas.open_book(Path(folder), info=info)
-            self._info_refreshed = True
         if book is None:
             raise ValueError(
                 "在 PCRCalculator 目录里找不到 StreamingAssets/Datas 下的角色表（chara_name.json 等）。\n"
@@ -2126,7 +2621,7 @@ class App(ttk.Frame):
         if self.roster_groups:
             self._refresh_groups()
         self._append_log(
-            f"角色表：{len(book.characters())} 个角色（职能 / 属性 / 宽度 {len(book.info)} 条）"
+            f"角色表：{len(book.characters())} 个角色（unit_info.php {len(book.info)} 条）"
         )
         return book
 
@@ -2367,7 +2862,9 @@ class App(ttk.Frame):
             "zero": ("进度", "阵容", "逐刀操作", "", "最高期望伤害", "场次"),
             "cycle": ("模式", "层数", "", "记录", "最高期望伤害", "场次"),
             "roster": ("队伍", "进度", "角色", "操作", "最高期望伤害", "场次"),
-        }[mode]
+        }.get(mode)
+        if names is None:
+            names = ("搜索记录", "进度", "", "结果", "最高期望伤害", "场次")
         columns = self.result_tree["columns"]
         for col, title in zip(columns, names):
             self.result_tree.heading(col, text=title)
@@ -2435,6 +2932,8 @@ class App(ttk.Frame):
     # -------------------------------------------------------------------- axis
 
     def _drop_axis_files(self, paths) -> None:
+        if self.auto_run is not None or isinstance(self.session, RosterBatchSession):
+            return
         axis = next((Path(path) for path in paths if Path(path).suffix.lower() == ".xlsx"), None)
         if axis is None:
             self._notice("请拖入 PCRCalculator 导出的 .xlsx 时间轴。")
@@ -2444,6 +2943,8 @@ class App(ttk.Frame):
             self._append_log("一次拖入了多条轴，本次已载入第一条 Excel 文件。")
 
     def ask_axis(self) -> None:
+        if self.auto_run is not None:
+            return
         path = filedialog.askopenfilename(
             title="选择 PCRCalculator 导出的轴",
             initialdir=str(self.axis_dir),
@@ -2493,10 +2994,11 @@ class App(ttk.Frame):
             f"｜建议 {duration} 秒｜种子 {save.battle_seed if save.battle_seed is not None else '未指定'}"
         )
         self.rebuild_targets()
-        self._sync_profile_to_axis()
+        if getattr(self, "auto_run", None) is None:
+            self._sync_profile_to_axis()
         self.status_var.set(f"已载入 {save.path.name}：{len(self.targets)} 个可调项")
         self._append_log(f"载入轴 {save.path}")
-        self._set_running(False)
+        self._set_running(getattr(self, "auto_run", None) is not None)
 
     def _sync_profile_to_axis(self) -> None:
         """按轴里实际有的东西纠正「序列类型」。
@@ -2756,7 +3258,7 @@ class App(ttk.Frame):
             self.items_tree.configure(displaycolumns=("label", "frame"))
         self.items_frame.configure(text="可调项（点击选择）" if key == "frame" else "原轴出手顺序")
         actions = {"frame": "开始调帧", "ga": "开始优化", "anneal": "开始退火", "roster": "开始阵容搜索",
-                   "zero": "开始低押", "cycle": "开始循环搜索"}
+                   "zero": "开始低押", "cycle": "开始循环搜索", AUTO_RUN: "开始挂机"}
         self.start_button.configure(text=actions[key])
 
     # ------------------------------------------------------- settings storage
@@ -2801,6 +3303,9 @@ class App(ttk.Frame):
             "check_archive": bool(self.check_archive_var.get()),
             "excel": self.axis_var.get().strip(),
             "mode": self._mode(),
+            "auto_sequence": list(self.auto_sequence),
+            "auto_rounds": self.auto_rounds_var.get(),
+            "auto_infinite": self.auto_infinite_var.get(),
             "cycle": {k: v.get() for k, v in self.cycle_vars.items()},
             "zero": {k: v.get() for k, v in self.zero_vars.items()},
             **parameters,
@@ -2902,6 +3407,13 @@ class App(ttk.Frame):
         mode = str(data.get("mode") or mode_registry.FRAME)
         self.mode_var.set(dict(MODES).get(mode, MODES[0][1]))
         self._sync_mode()
+        sequence = data.get("auto_sequence")
+        if isinstance(sequence, list) and all(key in AUTO_RUN_MODES for key in sequence):
+            self.auto_sequence[:] = sequence
+            if hasattr(self, "auto_sequence_tree"):
+                self._render_auto_sequence()
+        self.auto_rounds_var.set(str(data.get("auto_rounds") or "1"))
+        self.auto_infinite_var.set(bool(data.get("auto_infinite", False)))
         for section, variables in self._parameter_vars().items():
             values = data.get(section)
             if not isinstance(values, dict):
@@ -3053,56 +3565,168 @@ class App(ttk.Frame):
                 "（里面要有 server\\PCRCalculatorServer.exe），或者取消自动启动、自己先开摸轴器。"
             )
         # ensure() runs on the worker thread, so it must log through the queue.
-        self.hosted = HostedServer(exe, port=self._port(), log=self._log)
+        port = self._port()
+        if self.hosted is None or (self.hosted.executable, self.hosted.port) != (exe, port):
+            self.hosted = HostedServer(exe, port=port, log=self._log)
+
+    def _search_settings_for(self, spec):
+        if spec.key == mode_registry.FRAME:
+            return FrameSettings(self._job_settings(), self._search_settings())
+        if spec.key == mode_registry.GA:
+            return self._ga_settings()
+        if spec.key == mode_registry.ANNEAL:
+            return self._anneal_settings()
+        if spec.key == mode_registry.ZERO:
+            return self._zero_settings()
+        if spec.key == mode_registry.ROSTER:
+            if not self._accessory_pool() and not self.roster_current_team_var.get():
+                raise ValueError("先在「候选角色」里挑人（或点「选择角色…」）。")
+            return self._roster_settings()
+        if spec.key == mode_registry.CYCLE:
+            values = {k: v.get() for k, v in self.cycle_vars.items()}
+            for k in ("battle_time", "seed", "samples", "batch_size", "timeout"):
+                values[k] = getattr(self, k + "_var").get()
+            return dataclasses.replace(spec.from_values(values, self.save), endpoint=endpoint_for(self._port()))
+        return spec.from_values(spec.defaults(), self.save)
+
+    def _frame_targets(self, settings: FrameSettings) -> list:
+        if not self.save.has_frames:
+            raise ValueError("这条轴里没有帧数据（只有语义 UB 数据）。\n"
+                             "逐帧搜索需要帧轴，请先用语义 GA 生成结果轴。")
+        return build_targets(
+            self.save.frames, self.save.unit_ids,
+            names=self.save.names, boss_name=self.save.boss_name,
+            include_boss=settings.job.include_boss, items=settings.job.items,
+        )
+
+    def _start_auto_run(self) -> None:
+        if not self.auto_sequence:
+            self._notice("请先添加至少一种搜索模式。")
+            return
+        try:
+            rounds = None if self.auto_infinite_var.get() else self._number(
+                self.auto_rounds_var, "挂机循环轮数", 1, 10 ** 9,
+            )
+            settings = {}
+            for mode in dict.fromkeys(self.auto_sequence):
+                settings[mode] = self._search_settings_for(mode_registry.get(mode))
+            frame = settings.get(mode_registry.FRAME)
+            targets = self._frame_targets(frame) if frame and self.save.has_frames else []
+            if frame and frame.job.items == frozenset():
+                raise ValueError("逐帧搜索已启用「只调勾选项」，但没有选中任何项。")
+            if self.auto_sequence[0] == mode_registry.FRAME and not targets:
+                self._frame_targets(frame)
+                raise ValueError("第一步是逐帧搜索，按当前设置没有可调的项。")
+            self._prepare_server()
+            ub_count = sum(len(row) for row in self.save.frames[:5])
+            estimate = sum(search_battles(mode, settings[mode], targets=len(targets), ub_count=ub_count)
+                           for mode in self.auto_sequence)
+            minutes = (estimate + 9_999) // 10_000
+            hours, remaining = divmod(minutes, 60)
+        except ValueError as exc:
+            self._report_error(f"无法开始挂机：{exc}")
+            return
+
+        schedule = "无限循环" if rounds is None else f"循环 {rounds} 轮"
+        if rounds is not None and rounds > 1:
+            total_hours, total_minutes = divmod((estimate * rounds + 9_999) // 10_000, 60)
+            schedule += f"，全程估算约 {total_hours} 小时 {total_minutes} 分"
+        if not self._confirm_search(
+            "确认开始挂机",
+            "请确认各搜索模式的设定是否正确。设置数值太大可能导致运行时间过长。\n\n"
+            f"{schedule}，每轮 {len(self.auto_sequence)} 步。按当前轴估算，每轮约 {estimate:,} 场战斗，"
+            f"按 1 分钟/万次计算，约 {hours} 小时 {remaining} 分。",
+            action="开始挂机",
+        ):
+            return
+        try:
+            self._check_server_archive()
+            directory = timestamp_dir(self._out_root(), "挂机模式")
+        except OSError as exc:
+            self._report_error(f"无法创建挂机目录：{exc}")
+            return
+        self.auto_run = AutoRun(directory, tuple((mode, settings[mode]) for mode in self.auto_sequence), rounds)
+        self.save_settings()
+        self._append_log(f"挂机目录 {directory}")
+        self._launch_auto_step()
+
+    def _launch_auto_step(self) -> None:
+        run = self.auto_run
+        mode, settings = run.sequence[run.step % len(run.sequence)]
+        spec = mode_registry.get(mode)
+        try:
+            targets = self._frame_targets(settings) if mode == mode_registry.FRAME else []
+            if mode == mode_registry.FRAME and not targets:
+                raise ValueError("当前结果轴没有符合逐帧设置的可调项。")
+            folder = run.directory / f"{run.step + 1:04d}-{spec.label}"
+            folder.mkdir()
+            self._launch_search(spec, settings, targets, folder)
+        except (ValueError, OSError) as exc:
+            self._report_error(f"{run.stage}无法开始：{exc}")
+            self._end_auto_run("挂机已停止，见日志")
+
+    def _finish_auto_step(self, session, code: int) -> None:
+        run = self.auto_run
+        self._close_log_file()
+        workbook = session.workbook
+        if code in (OK, CANCELLED) and workbook is not None and Path(workbook).is_file():
+            path = Path(workbook)
+            selection = self.selection.copy()
+            self.open_axis(path, keep_run_group=True)
+            if self.save is None or self.save.path != path:
+                self._end_auto_run("挂机已停止，结果轴读取失败")
+                return
+            if any(mode == mode_registry.FRAME and settings.job.items is not None for mode, settings in run.sequence):
+                self.selection.intersection_update(selection)
+                self.refresh_items()
+        elif code == OK:
+            self._report_error(f"{run.stage}未生成可载入的结果轴。")
+            self._end_auto_run("挂机已停止，缺少结果轴")
+            return
+
+        if run.stopping or code == CANCELLED:
+            self._end_auto_run(f"挂机已停止（{run.stage}）")
+        elif code != OK:
+            self._end_auto_run(f"挂机已停止（{run.stage}失败，见日志）")
+        else:
+            run.step += 1
+            if run.rounds is not None and run.step == run.rounds * len(run.sequence):
+                self._end_auto_run(f"挂机完成，共 {run.rounds} 轮、{run.step} 步")
+            else:
+                self._launch_auto_step()
+
+    def _end_auto_run(self, message: str) -> None:
+        run, self.auto_run = self.auto_run, None
+        self._close_log_file()
+        self._set_running(False)
+        self.status_var.set(message)
+        self._append_log(f"{message}。挂机目录 {run.directory}")
+        self.save_settings()
+        if run.closing:
+            self.after_idle(self.on_close)
 
     def start(self, resume_state: dict | None = None, run_dir: Path | None = None) -> None:
+        if self.auto_run is not None or self.session is not None or self._probe_running:
+            return
         if self.save is None:
             self._notice("先选一条 PCRCalculator 导出的轴。")
             return
         if self.worker is not None and self.worker.is_alive():
             return
+        if self._mode() == AUTO_RUN:
+            self._start_auto_run()
+            return
         spec = self._mode_spec()
         mode = spec.key
         targets: list = []
         try:
+            settings = self._search_settings_for(spec)
             if mode == mode_registry.FRAME:
-                if not self.save.has_frames:
-                    raise ValueError(
-                        "这条轴里没有帧数据（只有语义 UB 数据）。\n"
-                        "逐帧搜索需要帧轴，请把「优化模式」切到语义 GA。"
-                    )
-                job_settings = self._job_settings()
-                search_settings = self._search_settings()
-                settings: object = FrameSettings(job_settings, search_settings)
-                targets = build_targets(
-                    self.save.frames, self.save.unit_ids,
-                    names=self.save.names, boss_name=self.save.boss_name,
-                    include_boss=job_settings.include_boss, items=job_settings.items,
-                )
-                if self.only_checked_var.get() and not self.selection:
-                    self._notice("没有选中任何项。")
-                    return
+                targets = self._frame_targets(settings)
                 if not targets:
-                    self._notice("按当前设置没有可调的项。")
+                    self._notice("没有选中任何项。" if settings.job.items == frozenset()
+                                 else "按当前设置没有可调的项。")
                     return
-            elif mode == mode_registry.GA:
-                settings = self._ga_settings()
-            elif mode == mode_registry.ANNEAL:
-                settings = self._anneal_settings()
-            elif mode == mode_registry.ZERO:
-                settings = self._zero_settings()
-            elif mode == mode_registry.ROSTER:
-                if not self._accessory_pool() and not self.roster_current_team_var.get():
-                    raise ValueError("先在「候选角色」里挑人（或点「选择角色…」）。")
-                settings = self._roster_settings()
-            elif mode == mode_registry.CYCLE:
-                values = {k: v.get() for k, v in self.cycle_vars.items()}
-                for k in ("battle_time", "seed", "samples", "batch_size", "timeout"):
-                    values[k] = getattr(self, k + "_var").get()
-                settings = dataclasses.replace(spec.from_values(values, self.save), endpoint=endpoint_for(self._port()))
-            else:
-                # 以后新接的模式：界面不熟它，就用它声明的默认值。
-                settings = spec.from_values(spec.defaults(), self.save)
             self._prepare_server()
             if mode == mode_registry.ROSTER:
                 self._load_roster_book()
@@ -3110,34 +3734,50 @@ class App(ttk.Frame):
             self._report_error(str(exc))
             return
         try:
+            if mode == mode_registry.ROSTER:
+                battles = roster_battles(self.save, settings, state=resume_state)
+            else:
+                battles = search_battles(
+                    mode, settings, targets=len(targets),
+                    ub_count=sum(len(row) for row in self.save.frames[:5]),
+                )
+        except (AttributeError, TypeError, ValueError) as exc:
+            self._report_error(f"无法估算本次战斗场次：{exc}")
+            return
+        if not self._confirm_battle_budget(battles):
+            return
+        try:
             run_dir = Path(run_dir) if run_dir else timestamp_dir(self._out_root(), spec.label)
             run_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             self._report_error(f"无法创建运行目录：\n{exc}")
             return
+        self._check_server_archive()
+        try:
+            self._launch_search(spec, settings, targets, run_dir, resume_state=resume_state)
+        except (ValueError, OSError) as exc:
+            self._close_log_file()
+            self._report_error(f"无法开始：{exc}")
+
+    def _launch_search(self, spec, settings, targets, run_dir, *, resume_state=None) -> None:
+        mode = spec.key
         self.last_run_dir = run_dir
         self._open_log_file(run_dir / "log.txt")
         self._append_log(f"运行目录 {run_dir}")
-        self._append_log(f"优化模式 {spec.label}；接口 {getattr(settings, 'endpoint', endpoint_for(self._port()))}")
-        self._check_server_archive()
+        endpoint = settings.job.endpoint if mode == mode_registry.FRAME else settings.endpoint
+        self._append_log(f"优化模式 {spec.label}；接口 {endpoint}")
         if targets:
             self._append_log(f"将测 {len(targets)} 项；{settings.search.describe()}")
         for line in spec.plan(self.save, settings):
             self._append_log(line)
-        try:
-            extra: dict = {}
-            if mode == mode_registry.ROSTER and self.roster_book is not None:
-                extra["names"] = {
-                    unit: self.roster_book.label(unit) for unit in settings.candidate_pool
-                }
-            self.session = spec.open_session(
-                self.save, settings, run_dir, log=self._log, resume_state=resume_state, **extra,
-            )
-        except (ValueError, OSError) as exc:
-            self._close_log_file()
-            self._report_error(f"无法开始：{exc}")
-            return
-        self.save_settings()
+        extra: dict = {}
+        if mode == mode_registry.ROSTER and self.roster_book is not None:
+            extra["names"] = {unit: self.roster_book.label(unit) for unit in settings.candidate_pool}
+        self.session = spec.open_session(
+            self.save, settings, run_dir, log=self._log, resume_state=resume_state, **extra,
+        )
+        if self.auto_run is None:
+            self.save_settings()
         self.shown_results = 0
         self.shown_history = 0
         self.output.select(self.log_tab)
@@ -3160,7 +3800,7 @@ class App(ttk.Frame):
             total = settings.depth or settings.polish_stalls
         self.progress.configure(maximum=max(total, 1), value=0)
         self._set_running(True)
-        self.status_var.set(f"运行中…（{spec.label}）")
+        self.status_var.set(f"挂机中（{self.auto_run.stage}）" if self.auto_run else f"运行中…（{spec.label}）")
         self.worker = threading.Thread(target=self._run_worker, name="tune", daemon=True)
         self.worker.start()
 
@@ -3170,15 +3810,16 @@ class App(ttk.Frame):
         try:
             if self.hosted is not None:
                 self.hosted.ensure()
-            self.events.put(("done", session.run()))
+            result = ("done", session.run())
         except Exception as exc:  # noqa: BLE001 - surfaced in the window
             detail = "".join(traceback.format_exception_only(type(exc), exc)).strip()
-            self.events.put(("error", detail))
+            result = ("error", detail)
         finally:
             try:
                 session.close()
             except Exception:  # noqa: BLE001 - closing must not mask the result
                 pass
+        self.events.put(result)
 
     def _check_server_archive(self) -> None:
         """Check/update archive data on the GUI thread before a server launch."""
@@ -3213,18 +3854,42 @@ class App(ttk.Frame):
     def stop(self) -> None:
         if self.session is None:
             return
+        if self.auto_run is not None:
+            self.auto_run.stopping = True
         self.session.cancel()
         self.stop_button.configure(state="disabled")
+        if self._batch_window is not None:
+            self._batch_stop.configure(state="disabled")
         self.status_var.set("收到停止请求：正在保存当前最高结果…")
         self._append_log("收到停止请求：正在保存当前最高结果。")
 
     def on_close(self) -> None:
         """Closing the window mid-run must not silently swallow a half-done search."""
         if self.session is not None:
+            if self._batch_closing:
+                return
+            auto = self.auto_run
+            if auto is not None and auto.closing:
+                return
+            batch = isinstance(self.session, RosterBatchSession)
+            label = "挂机模式" if auto else self.session.label if batch else self._mode_spec().label
             if not messagebox.askyesno(
                 TITLE,
-                f"{self._mode_spec().label}正在运行。\n关闭窗口会保存停止前的最高结果并保留 state.json。\n现在停止并退出吗？",
+                f"{label}正在运行。\n"
+                "关闭窗口会保存停止前的最高结果并保留 state.json。\n现在停止并退出吗？",
+                parent=self._batch_window if batch else self.master,
             ):
+                return
+            if auto is not None:
+                if self.auto_run is auto:
+                    auto.closing = True
+                    self.stop()
+                    return
+                self.after_idle(self.on_close)
+                return
+            if batch:
+                self._batch_closing = True
+                self.stop()
                 return
             self.session.cancel()
             self._append_log("关闭窗口：已请求停止，正在保存当前最高结果。")
@@ -3243,15 +3908,19 @@ class App(ttk.Frame):
     def _on_finished(self, code: int) -> None:
         session, self.session = self.session, None
         self.worker = None
+        if self.auto_run is not None:
+            self._finish_auto_step(session, code)
+            return
         try:
+            if isinstance(session, RosterBatchSession):
+                self._finish_roster_batch(session, code)
+                return
             job = session.job if session else None
             if job is not None:
                 self._refresh_progress(job)
             summary = getattr(session, "summary", None) or {}
             if summary.get("teams"):
-                self.roster_results = [dict(item) for item in summary["teams"]]
-                self.roster_source = session.save
-                self.roster_result_settings = session.settings
+                self._remember_roster_results(session)
             semantic = getattr(job, "history", None) is not None
             roster = getattr(job, "teams_total", None) is not None
             if code == CANCELLED:
@@ -3315,6 +3984,73 @@ class App(ttk.Frame):
             self._set_running(False)
             self._close_log_file()
 
+    def _remember_roster_results(self, session) -> None:
+        window = getattr(self, "_probe_window", None)
+        if window is not None and window.winfo_exists():
+            window.destroy()
+        self.roster_checked.clear()
+        self.roster_results = [dict(item) for item in session.summary["teams"]]
+        if session.save.is_clan_battle:
+            for item in self.roster_results:
+                item["clan_ex_locks"] = session.settings.clan_ex_locks
+        self.roster_source = session.save
+        self.roster_result_settings = session.settings
+        self.roster_run_root = session.run_dir.parent
+
+    def _finish_roster_batch(self, session, code) -> None:
+        window = self._batch_window
+        if window is not None:
+            self._refresh_batch_progress(session)
+            window.grab_release()
+            if sys.platform == "win32":
+                self.master.attributes("-disabled", False)
+            self._roster_result_tree.state(["!disabled"])
+            for control in self._batch_controls:
+                control.configure(state="normal")
+            self._batch_stop.pack_forget()
+            self._roster_close_button.configure(text="关窗", command=window.destroy, state="normal")
+            window.title("阵容结果（前 100 支）")
+            window.protocol("WM_DELETE_WINDOW", window.destroy)
+            self._batch_controls = []
+            self._batch_window = None
+        summary = session.summary
+        if summary.get("teams"):
+            updated = {frozenset(item["team"]): item for item in summary["teams"]}
+            selected = {frozenset(item["team"]) for item in session.selected}
+            self.roster_results = sorted(
+                (updated.get(frozenset(item["team"]), item) for item in self.roster_results),
+                key=lambda item: -item["damage"],
+            )
+            self.roster_checked.clear()
+            self.roster_checked.update(
+                rank for rank, item in enumerate(self.roster_results, start=1)
+                if frozenset(item["team"]) in selected
+            )
+            self.roster_result_settings = session.settings
+            self.roster_run_root = session.run_dir.parent
+            if window is not None:
+                self._render_roster_results()
+        if window is not None and self._restore_roster_checks is not None:
+            self._restore_roster_checks()
+        if self._batch_closing:
+            if window is not None:
+                window.destroy()
+            self.after_idle(self.on_close)
+            return
+        if self._batch_close_on_finish:
+            if window is not None:
+                window.destroy()
+            self._batch_close_on_finish = False
+            return
+        state = "已停止" if code == CANCELLED else "完成" if code == OK else "失败"
+        self.progress.configure(value=len(session.results))
+        self.status_var.set(f"{session.label}{state}，成功 {summary.get('completed', 0)}/{len(session.selected)} 支，"
+                            f"失败 {summary.get('failed', 0)} 支")
+        if summary:
+            self._append_log(f"批量报告 {session.run_dir / '报告.md'}")
+        if session.workbook is not None and session.workbook.is_file():
+            self._load_result_axis(session.workbook)
+
     # ------------------------------------------------------------------- pump
 
     def _pump(self) -> None:
@@ -3345,7 +4081,10 @@ class App(ttk.Frame):
                     log_batch.append(f"[error] {payload}")
                     self.status_var.set("出错：见日志")
                     flush_logs()
-                    self._report_error(f"{self._mode_spec().label}过程中出错：\n{payload}")
+                    label = self.auto_run.stage if self.auto_run else (
+                        getattr(self.session, "label", None) or self._mode_spec().label
+                    )
+                    self._report_error(f"{label}过程中出错：\n{payload}")
                     self._on_finished(-1)
                 elif kind == "icons":
                     done, total = payload
@@ -3362,11 +4101,13 @@ class App(ttk.Frame):
                     self.icon_status.configure(text=f"图标包：已导入 {payload} 个")
                     log_batch.append(f"图标包：已导入 {payload} 个图标到 {_icon_dir_text()}")
                 elif kind == "probe":
+                    self._probe_running = False
                     fill = getattr(self, "_probe_fill", None)
                     if callable(fill):
                         fill(payload)
                     self.status_var.set("已列出这队的 32 种组合")
                 elif kind == "probe_error":
+                    self._probe_running = False
                     log_batch.append(f"[error] 试这队失败：{payload}")
                     flush_logs()
                     self._report_error(f"试这队失败：\n{payload}")
@@ -3386,7 +4127,10 @@ class App(ttk.Frame):
         flush_logs()
         if self.session is not None:
             try:
-                self._refresh_progress(self.session.job)
+                if isinstance(self.session, RosterBatchSession):
+                    self._refresh_batch_progress(self.session)
+                else:
+                    self._refresh_progress(self.session.job)
             except Exception as exc:  # noqa: BLE001 - never stop the pump
                 self.status_var.set(f"界面更新出错：{exc}")
         # 有积压时尽快继续小批量处理，空闲时恢复较低频率，避免无意义唤醒。
@@ -3404,7 +4148,10 @@ class App(ttk.Frame):
         if type(job).__name__ == "CycleJob":
             best = f"{job.best.metric:,.0f}" if job.best else "—"
             battles = self._battle_counter(job, job.simulations)
-            self.status_var.set(f"运行中…（循环搜索：{job.progress_stage}）")
+            if self.auto_run is None:
+                self.status_var.set(f"运行中…（循环搜索：{job.progress_stage}）")
+            elif not self.auto_run.stopping:
+                self.status_var.set(f"挂机中（{self.auto_run.stage} · {job.progress_stage}）")
             if job.settings.depth == 0:
                 rounds = len(job.polish_history)
                 stalls = next((i for i, entry in enumerate(reversed(job.polish_history))
@@ -3619,6 +4366,8 @@ class App(ttk.Frame):
     # ------------------------------------------------------------------ resume
 
     def resume(self) -> None:
+        if self.auto_run is not None or self.session is not None or self._probe_running:
+            return
         folder = filedialog.askdirectory(title="选择中断的运行目录", initialdir=str(self._out_root()))
         if not folder:
             return
@@ -3629,6 +4378,29 @@ class App(ttk.Frame):
             return
         try:
             config = read_json(config_path)
+            if config.get("mode") == BATCH_MODE:
+                self._prepare_server()
+                session = RosterBatchSession.resume(run_dir, endpoint=endpoint_for(self._port()), log=self._log)
+                pending = [item for item in session.selected if item["rank"] not in session.results]
+                battles = batch_battles(session.save, session.settings, session.mode, pending)
+                if not self._confirm_battle_budget(battles):
+                    session.close()
+                    return
+                batch_teams = {frozenset(item["team"]) for item in session.selected}
+                if (self.roster_source is None or self.roster_source.path.resolve() != session.save.path.resolve()
+                        or not batch_teams.issubset(frozenset(item.get("team") or ()) for item in self.roster_results)):
+                    self.roster_results = sorted(session.selected, key=lambda item: -item["damage"])
+                self.roster_source = session.save
+                self.roster_result_settings = session.settings
+                self.roster_run_root = session.run_dir.parent
+                self.roster_checked.clear()
+                self.roster_checked.update(
+                    rank for rank, item in enumerate(self.roster_results, start=1)
+                    if frozenset(item["team"]) in batch_teams
+                )
+                window = self.show_roster_results(session)
+                self._launch_roster_batch(session, window)
+                return
             excel = Path(str(config.get("excel") or ""))
             if not excel.is_file():
                 self._report_error(f"运行目录里记录的轴文件不在了：\n{excel}")
@@ -3778,6 +4550,8 @@ class App(ttk.Frame):
         self._set_roster_chain_controls(running)
         self.open_dir_button.configure(state="disabled" if running else "normal")
         self.open_report_button.configure(state="disabled" if running else "normal")
+        self.mode_box.configure(state="disabled" if self.auto_run else "readonly")
+        self._sync_auto_controls()
 
     def _set_roster_chain_controls(self, running: bool) -> None:
         enabled = bool(self.save and self.save.is_labyrinth_boss and not running)
@@ -3803,33 +4577,74 @@ def _fit_window(root: tk.Tk) -> None:
     root.geometry(f"{width}x{height}")
 
 
-def _set_window_icon(root: tk.Tk) -> None:
-    path = Path(__file__).with_name("app-icon.png")
-    image = tk.PhotoImage(master=root, file=str(path))
-    root.iconphoto(True, image)
-    root._app_icon = image
+def _dialog_window(parent: tk.Misc) -> tk.Toplevel:
+    window = tk.Toplevel(parent)
     if sys.platform == "win32":
-        # Tk 可让系统自行补小图标；显式给两个 Windows 图标槽同一张原图。
-        import ctypes
-        from ctypes import wintypes
+        def apply_icon(event):
+            if event.widget is window:
+                _set_window_icon(window)
+                window.unbind("<Map>", binding)
 
-        user32 = ctypes.WinDLL("user32")
-        create = user32.CreateIconFromResourceEx
-        create.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
-                           ctypes.c_int, ctypes.c_int, wintypes.UINT]
-        create.restype = wintypes.HICON
-        png = path.read_bytes()
-        icon = create(png, len(png), True, 0x30000, image.width(), image.height(), 0)
+        # 等 Tk 建好子窗口的 Windows 外层句柄，再设置标题栏图标。
+        binding = window.bind("<Map>", apply_icon, add="+")
+    return window
+
+
+def _set_window_icon(window: tk.Tk | tk.Toplevel) -> None:
+    if isinstance(window, tk.Tk):
+        image = tk.PhotoImage(master=window, file=str(APP_ICON_PATH))
+        window.iconphoto(True, image)
+        window._app_icon = image
+    if sys.platform != "win32":
+        return
+
+    import ctypes
+    from ctypes import wintypes
+    from io import BytesIO
+
+    user32 = ctypes.WinDLL("user32")
+    create = user32.CreateIconFromResourceEx
+    create.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+                       ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    create.restype = wintypes.HICON
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = wintypes.LPARAM
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    if isinstance(window, tk.Tk):
+        window.update_idletasks()
+    hwnd = user32.GetAncestor(window.winfo_id(), 2)
+    if not hwnd:
+        return
+
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None
+
+    original = APP_ICON_PATH.read_bytes()
+    icons = []
+    # WM_SETICON 的两个槽分别用于标题栏和 Alt+Tab。
+    for slot, width_metric, height_metric in ((0, 49, 50), (1, 11, 12)):
+        width = user32.GetSystemMetrics(width_metric)
+        height = user32.GetSystemMetrics(height_metric)
+        png = original
+        if Image is not None:
+            with Image.open(BytesIO(original)) as source, BytesIO() as resized:
+                source.convert("RGBA").resize((width, height), Image.Resampling.LANCZOS).save(resized, "PNG")
+                png = resized.getvalue()
+        icon = create(png, len(png), True, 0x30000, width, height, 0)
         if icon:
-            user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
-            user32.GetAncestor.restype = wintypes.HWND
-            user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-            user32.DestroyIcon.argtypes = [wintypes.HICON]
-            root.update_idletasks()
-            hwnd = user32.GetAncestor(root.winfo_id(), 2)
-            for slot in (0, 1):
-                user32.SendMessageW(hwnd, 0x80, slot, icon)
-            root.bind("<Destroy>", lambda e: user32.DestroyIcon(icon) if e.widget is root else None, add="+")
+            user32.SendMessageW(hwnd, 0x80, slot, icon)
+            icons.append(icon)
+
+    def destroy_icons(event):
+        if event.widget is window:
+            for icon in icons:
+                user32.DestroyIcon(icon)
+
+    window.bind("<Destroy>", destroy_icons, add="+")
 
 
 def main(argv: list[str] | None = None) -> int:

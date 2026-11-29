@@ -55,13 +55,16 @@ def test_locate_datas_accepts_install_dir_data_dir_and_datas_dir(tmp_path: Path)
 
 def test_names_prefer_nickname_and_fall_back_to_full_name(tmp_path: Path) -> None:
     _datas_dir(tmp_path)
-    book = datas.open_book(tmp_path)
+    book = datas.open_book(
+        tmp_path,
+        info={136001: datas.UnitInfo(role=1, talent=1, name="涅妃·新年")},
+    )
     assert book is not None
     assert book.name(115001) == "似似花(新年)"
     assert book.nickname(115001) == "春花"
     assert book.label(115001) == "春花"
     assert book.name(136001) == "角色1360"       # chara_name 里没有
-    assert book.label(136001) == "涅妃"          # nickname.json 兜底
+    assert book.label(136001) == "涅妃·新年"      # 无 Datas 简称时使用 unit_info.php 的名字
     assert book.label(100101) == "猫拳"          # UnitNickNameDic 优先
     assert book.label(999999) == "角色9999"
 
@@ -70,7 +73,7 @@ def test_characters_skip_the_ones_without_a_real_name(tmp_path: Path) -> None:
     _datas_dir(tmp_path)
     info = {
         100101: datas.UnitInfo(role=1, talent=1, width=200),
-        136001: datas.UnitInfo(role=7, talent=4, width=732),
+        136001: datas.UnitInfo(role=7, talent=4, width=732, name="涅妃"),
     }
     book = datas.open_book(tmp_path, info=info)
     assert book is not None
@@ -167,7 +170,7 @@ def test_missing_book_returns_none(tmp_path: Path) -> None:
 def test_broken_json_file_is_tolerated(tmp_path: Path) -> None:
     root = _datas_dir(tmp_path)
     (root / "nickname.json").write_text("{not json", encoding="utf-8")
-    book = datas.open_book(tmp_path)
+    book = datas.open_book(tmp_path, info={})
     assert book is not None
     assert book.label(100101) == "猫拳"
     assert book.label(136001) == "角色1360"

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "PcrTimelineTester"
-version = "1.2.0"
+version = "1.2.2"
 description = "PcrTimelineTester：基于 PCRCalculator /simulate 接口的独立调轴工具（逐帧搜索 + 语义 GA）"
 readme = "README.md"
 requires-python = ">=3.10"

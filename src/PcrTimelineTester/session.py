@@ -708,7 +708,7 @@ class RosterSession:
                              "帧轴记录首个种子下该配装和操作的实放 UB。"])
                 frames = tuned.frames
                 source = tuned
-                damage = int(score.damage)
+                damage = _source_damage(tuned)
             else:
                 source = self.save
                 frames = self.save.frames
@@ -735,7 +735,8 @@ class RosterSession:
         write_tuned_save(
             workbook, tuned, tuned.frames,
             battle_seed=self.settings.seed,
-            damage=int(summary.get("final") or 0),
+            damage=_source_damage(tuned),
+            expected_damage=int(tuned.raw.get("exceptDamage") or 0) * 10000,
             summary=rows,
             sheet_name="阵容结果",
         )

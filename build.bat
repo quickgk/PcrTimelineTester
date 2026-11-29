@@ -4,19 +4,22 @@ cd /d "%~dp0"
 
 set "PY=python"
 where py >nul 2>nul
-if not errorlevel 1 set "PY=py -3"
+if not errorlevel 1 (
+    py -3.12 --version >nul 2>nul
+    if not errorlevel 1 set "PY=py -3.12"
+)
 
 %PY% --version >nul 2>nul
 if errorlevel 1 goto python_missing
 
-%PY% -c "import PyInstaller, PIL, tkinterdnd2" >nul 2>nul
-if errorlevel 1 (
-    echo Installing build dependencies...
-    %PY% -m pip install "pyinstaller>=6" "pillow>=10,<12" "tkinterdnd2>=0.4.3,<0.5"
+if not exist ".build-venv\Scripts\python.exe" (
+    echo Creating an isolated build environment...
+    %PY% -m venv .build-venv
     if errorlevel 1 goto build_failed
 )
 
-%PY% tools\build_frozen.py %*
+set "BUILD_PY=.build-venv\Scripts\python.exe"
+%BUILD_PY% tools\build_frozen.py --install-deps %*
 if errorlevel 1 goto build_failed
 
 echo.

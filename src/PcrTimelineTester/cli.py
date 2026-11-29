@@ -505,6 +505,17 @@ def _command_resume(args: argparse.Namespace) -> int:
     if not (run_dir / CONFIG).is_file():
         raise ValueError(f"{run_dir} 不是运行目录（缺少 {CONFIG}）")
     config = read_json(run_dir / CONFIG)
+    if config.get("mode") == "roster-batch":
+        from .roster_batch import RosterBatchSession
+
+        with RunLog(run_dir / LOG) as log:
+            session = RosterBatchSession.resume(run_dir, endpoint=getattr(args, "endpoint", None), log=log)
+            previous = _install_cancel_handler(session, log, "会保存各队的进度与最高结果")
+            try:
+                return session.run()
+            finally:
+                if previous is not None:
+                    signal.signal(signal.SIGINT, previous)
     excel = Path(str(config.get("excel") or ""))
     if not excel.is_file():
         raise ValueError(f"运行目录里记录的轴文件不存在：{excel}")

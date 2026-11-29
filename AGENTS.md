@@ -26,7 +26,7 @@
 - 界面、日志、报告和错误使用中文。Tk 控件及变量只在主线程访问。通过 `_report_error()` / `_notice()` 显示提示，退出运行中的任务才弹确认框。
 - 昼夜配色集中在 `Palette`。勾选框以对勾表示选中、空框表示未选，选项卡用下划线标识当前页，保留键盘切换、空格勾选和滚动条拖动。
 - 设置、预设、图标、角色资料缓存及服务和崩溃日志放在 `%LOCALAPPDATA%\PcrTimelineTester\`。冻结版以 `--windowed` 运行，保留 `gui.main()` 初始化标准输出、错误流和崩溃日志的逻辑。
-- 名称及简称取自摸轴器 Datas。职能、属性和站位宽度经 `datas.load_unit_info()` 从 `unit_info.php` 获取并缓存，`unit_width()` 只读缓存。发现 Datas 新角色时每次会话最多主动刷新一次。选人窗口按站位排列，只展示职能和属性齐全的角色。图标仅处理 `unitId < 190000`，后缀优先级为 61、31、11。
+- 阵容角色及职能、属性、站位宽度和全名取自 `unit_info.php`，经 `datas.load_unit_info()` 获取并缓存；显示名优先用摸轴器 Datas 简称，没有简称时用接口 `name`。每次会话最多主动刷新一次，`unit_width()` 只读缓存。选人窗口按站位排列，只展示职能和属性齐全的角色。图标仅处理 `unitId < 190000`，后缀优先级为 61、31、11。
 - 角色图标资源下载自 [wthee.xyz](https://wthee.xyz/)。更新资源说明和发布图标包时，保留来源和 README 中的素材版权说明。
 
 ## 验证与发布
@@ -34,7 +34,7 @@
 ```powershell
 python -m compileall -q src tests
 python tools/run_tests.py
-python tools/build_frozen.py
+.\build.bat
 ```
 
 - 本地可用离线跑测器，CI 用 `python -m pytest -q`。真机验证用独立端口，保留用户的 8080 算器。用一条实际轴跑 `inspect` 和小规模搜索，核对报告、结果表及自动载入。
