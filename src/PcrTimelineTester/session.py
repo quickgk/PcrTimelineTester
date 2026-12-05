@@ -12,6 +12,7 @@ from .recovery import keep_failed_candidate
 
 from pathlib import Path
 import time
+from dataclasses import replace
 from typing import Any, Callable, Sequence
 
 from .frames import text
@@ -636,7 +637,7 @@ class RosterSession:
         self.log = log
         self.summary: dict = {}
         self.workbook: Path | None = None
-        self.names = {**save.names, **(names or {})}
+        self.names = {**(names or {}), **save.names}
         write_json(self.run_dir / CONFIG, {
             "excel": str(save.path),
             "mode": "roster",
@@ -703,6 +704,7 @@ class RosterSession:
                 summary["export"] = export
                 summary["final"] = int(score.damage)
                 tuned = self.job.evaluator.result_save(team, score.toggles, score.accessories)
+                tuned = replace(tuned, names={**tuned.names, **self.names})
                 rows = roster_workbook_summary(summary, names=self.names)
                 rows.append(["EX 配装", "会战 EX" if self.save.is_clan_battle else NORMAL_EX,
                              "帧轴记录首个种子下该配装和操作的实放 UB。"])
@@ -729,6 +731,7 @@ class RosterSession:
         team = tuple(int(unit) for unit in (export.get("team") or self.job.best_team or ()))
         rows = roster_workbook_summary(summary, names=self.names)
         tuned = self.job.evaluator.result_save(team, export["toggles"], export.get("accessories", ()))
+        tuned = replace(tuned, names={**tuned.names, **self.names})
         rows.append(["EX 配装", "会战 EX" if self.save.is_clan_battle else NORMAL_EX,
                      "帧轴记录首个种子下该配装和操作的实放 UB。"])
         workbook = self.run_dir / self.workbook_name
@@ -742,6 +745,16 @@ class RosterSession:
         )
         summary["result_workbook"] = str(workbook)
         self.workbook = workbook
+        if self.settings.save_web and self.settings.chain_teams == 1:
+            from .roster_web import write_roster_web
+
+            try:
+                web_path = self.run_dir / "阵容结果.html"
+                if write_roster_web(web_path, self.save, summary["teams"], self.names, log=self.log):
+                    summary["result_web"] = str(web_path)
+                    self.log(f"阵容网页 {web_path}")
+            except (OSError, ValueError) as exc:
+                self.log(f"阵容网页保存失败：{exc}")
         write_json(self.run_dir / REPORT_JSON, summary)
         write_roster_report(self.run_dir / REPORT_MD, summary, names=self.names)
         self.log(f"结果轴 {workbook}")
@@ -770,6 +783,7 @@ class RosterSession:
                 team, toggles, accessories, seed=battle_seed,
                 boss_hps=initial_hps[seed_index] if index > 1 else None,
             )
+            tuned = replace(tuned, names={**tuned.names, **self.names})
             enemy_hps = initial_hps[seed_index]
             final_hps = (team_data.get("final_hp_by_seed") or [{}])[seed_index]
             if index > 1:

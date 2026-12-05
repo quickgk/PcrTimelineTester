@@ -31,6 +31,8 @@
 
 ## 验证与发布
 
+- 每次完成修改都要同步更新 `README.md`、`使用说明书.md` 和 `RELEASE_NOTES.md`。README 说明用户可见的变化，使用说明书更新相关操作与参数。发布说明以相对 HEAD 的当前未提交改动为准，核对暂存区、工作区和新增文件，记录面向用户的功能与修复。
+
 ```powershell
 python -m compileall -q src tests
 python tools/run_tests.py

@@ -1,8 +1,6 @@
 """Tkinter front end: pick an axis, poke the parameters, watch the search.
 
-Only the standard library is involved (``tkinter`` ships with CPython on
-Windows), so the GUI adds no dependency to the tool.  Everything it does goes
-through :class:`PcrTimelineTester.session.TuneSession`, i.e. the same job, the same
+The GUI uses the same search sessions as the console, with the same job, the same
 files, the same "write the axis once at the end" rule as the console.
 
 Threading rule: the session runs in a worker thread, and *only* the main thread
@@ -36,6 +34,7 @@ from tkinter import font as tkfont
 
 from . import __version__
 from . import modes as mode_registry
+from .adaptive_tree import AdaptiveTree
 from .battle_budget import batch_battles, roster_battles, roster_team_battles, search_battles
 from .client import DEFAULT_CALC_STATS
 from .character_grid import CharacterGrid
@@ -46,7 +45,7 @@ from .ga.semantics import (
 from .ga.settings import GaSettings
 from .job import DECISION_TEXT, JobSettings
 from .modes import FrameSettings
-from .report import CONFIG, STATE, read_json, timestamp_dir
+from .report import CONFIG, REPORT_MD, STATE, read_json, timestamp_dir, timestamp_log
 from .roster_batch import BATCH_MODE, RosterBatchSession
 from .savefile import SaveFile, read_save
 from .search import SearchSettings, ThresholdMode
@@ -134,15 +133,11 @@ def _enable_axis_drop(root: tk.Tk, on_paths) -> None:
     register(root)
 
 
-def _icon_dir_text() -> str:
-    """图标缓存目录（给人看的那种短路径）。"""
-    from .datas import icon_dir
-
-    return str(icon_dir())
 CHECK_ON, CHECK_OFF = "√", "□"
 TITLE = "PcrTimelineTester"
 GEOMETRY_HINT = (1040, 620)
 APP_ICON_PATH = Path(__file__).with_name("app-icon.png")
+MANUAL_NAME = "使用说明书.md"
 
 # 工作区、面板和输入区使用不同明度，口径相同的颜色也用于非 ttk 控件。
 @dataclasses.dataclass(frozen=True)
@@ -665,6 +660,8 @@ class App(ttk.Frame):
             for param in mode_registry.ZERO_PARAMS if param.name not in shared
         }
         self.roster_pool_var = tk.StringVar(value="")
+        self.roster_pool_names_var = tk.StringVar(value="")
+        self.roster_web_var = tk.BooleanVar(value=False)
         self.roster_current_team_var = tk.BooleanVar(value=False)
         self.roster_chain_teams_var = tk.StringVar(value="单队")
         self.roster_beam_width_var = tk.StringVar(value="16")
@@ -855,7 +852,7 @@ class App(ttk.Frame):
         picker.pack(side="left", fill="x", expand=True)
         table = ttk.Frame(tab)
         table.grid(row=1, column=0, columnspan=4, sticky="ew")
-        self.auto_sequence_tree = tree = ttk.Treeview(table, columns=("order", "mode"), show="headings",
+        self.auto_sequence_tree = tree = AdaptiveTree(table, columns=("order", "mode"), show="headings",
                                                      height=7, selectmode="browse")
         tree.heading("order", text="顺序")
         tree.column("order", width=62, stretch=False, anchor="center")
@@ -1209,18 +1206,19 @@ class App(ttk.Frame):
         roster.columnconfigure(1, weight=1)
         roster.columnconfigure(3, weight=1)
         ttk.Label(roster, text="候选角色").grid(row=0, column=0, sticky="w", pady=1)
-        pool = ttk.Entry(roster, textvariable=self.roster_pool_var)
+        pool = ttk.Entry(roster, textvariable=self.roster_pool_names_var, state="readonly", width=18)
         pool.grid(row=0, column=1, columnspan=2, sticky="ew", padx=(6, 6), pady=1)
-        self._hint(pool, "要让程序挑的角色（逗号分隔的 unitId）。点右边按钮可以从摸轴器的角色表里挑。")
+        self.roster_pool_var.trace_add("write", self._refresh_pool_names)
+        self._hint(pool, "点右边的「选择角色」修改候选名单。")
         pick = ttk.Button(roster, text="选择角色…", command=self.choose_characters)
         pick.grid(row=0, column=3, sticky="w", pady=1)
-        self._hint(pick, "打开角色选择窗口：可以按职能 / 属性过滤，点一下勾选，图标会缓存到本机。")
+        self._hint(pick, "按名称、职能、属性、位置或类型筛选角色。")
 
         ttk.Label(roster, text="角色分组").grid(row=1, column=0, sticky="nw", pady=(8, 1))
         holder = ttk.Frame(roster)
         holder.grid(row=1, column=1, columnspan=3, sticky="nsew", pady=(8, 1))
         holder.columnconfigure(0, weight=1)
-        self.group_tree = ttk.Treeview(
+        self.group_tree = AdaptiveTree(
             holder, columns=("name", "minimum", "members"), show="headings", height=5
         )
         font = tkfont.nametofont("TkDefaultFont", root=self.master)
@@ -1231,6 +1229,9 @@ class App(ttk.Frame):
                                    stretch=column == "members", anchor="center" if column == "minimum" else "w")
         scroll = ttk.Scrollbar(holder, orient="vertical", command=self.group_tree.yview)
         self.group_tree.configure(yscrollcommand=scroll.set)
+        horizontal = ttk.Scrollbar(holder, orient="horizontal", command=self.group_tree.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.group_tree.configure(xscrollcommand=horizontal.set)
         self.group_tree.grid(row=0, column=0, sticky="nsew")
         scroll.grid(row=0, column=1, sticky="ns")
         self.group_tree.bind("<Double-1>", lambda _event: self.edit_group())
@@ -1308,10 +1309,6 @@ class App(ttk.Frame):
         self._hint(combos, "每支队伍都把「每个人 AUTO / SET」的 2^5 种组合各打一遍取最高；"
                            "关掉只打全 SET（OOOOO）。")
         row += 1
-        verify = ttk.Checkbutton(roster, text="跑完复核", variable=self.verify_var)
-        verify.grid(row=row, column=0, columnspan=2, sticky="w", pady=(2, 0))
-        self._hint(verify, "导出前用最优阵容再打一场确认伤害。")
-        row += 1
         gear_row = ttk.Frame(roster)
         gear_row.grid(row=row, column=0, columnspan=4, sticky="w")
         ttk.Label(gear_row, text="EX 饰品").pack(side="left")
@@ -1330,6 +1327,9 @@ class App(ttk.Frame):
         self.clan_ex_button.grid(row=row, column=0, columnspan=4, sticky="w", pady=3)
         self.clan_ex_button.grid_remove()
         row += 1
+        self.roster_web_check = ttk.Checkbutton(roster, text="保存当前结果到网页", variable=self.roster_web_var)
+        self.roster_web_check.grid(row=row, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        row += 1
         icon_row = ttk.Frame(roster)
         icon_row.grid(row=row, column=0, columnspan=4, sticky="ew", pady=(8, 0))
         pack_button = ttk.Button(icon_row, text="导入图标包…", command=self.import_icon_pack)
@@ -1342,7 +1342,7 @@ class App(ttk.Frame):
             row=1, column=2, padx=2, pady=2, sticky="ew")
         self.icon_bar = ttk.Progressbar(icon_row, mode="determinate", length=180)
         self.icon_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=4)
-        self.icon_status = ttk.Label(icon_row, text="图标缓存：%s" % _icon_dir_text(), wraplength=270, style="Muted.TLabel")
+        self.icon_status = ttk.Label(icon_row, wraplength=270, style="Muted.TLabel")
         self.icon_status.grid(row=2, column=0, columnspan=2, sticky="w")
         row += 1
         note = ttk.Label(
@@ -1652,11 +1652,12 @@ class App(ttk.Frame):
         )
         talent_box.pack(side="left", padx=(8, 0))
         Tooltip(talent_box, "按属性过滤：火 / 水 / 风 / 光 / 暗。")
-        ttk.Label(
-            filters,
-            text="按站位排列（攻击范围小的在前）；职能、属性、宽度来自 unit_info.php。",
-            style="Muted.TLabel",
-        ).pack(side="left", padx=(10, 0))
+        position_box = ttk.Combobox(filters, state="readonly", width=8,
+                                    values=("全部位置", "前卫", "中卫", "后卫"))
+        attack_box = ttk.Combobox(filters, state="readonly", width=8, values=("全部类型", "物理", "魔法"))
+        for box in (position_box, attack_box):
+            box.current(0)
+            box.pack(side="left", padx=(8, 0))
 
         holder = ttk.Frame(window)
         holder.grid(row=3, column=0, sticky="nsew", padx=8, pady=4)
@@ -1698,15 +1699,18 @@ class App(ttk.Frame):
         def render(*_args):
             query = search_var.get().strip().lower()
             role, talent = role_var.get(), talent_var.get()
+            position, attack = position_box.get(), attack_box.get()
             canvas.set_rows([c for c in ordered
                              if (role == "全部职能" or c.role_label == role)
                              and (talent == "全部属性" or c.talent_label == talent)
+                             and (position == "全部位置" or c.position == position)
+                             and (attack == "全部类型" or c.attack_type == attack)
                              and (not query or query in c.label.lower() or query in c.name.lower()
                                   or query in str(c.unit_id))])
 
         search_var.trace_add("write", render)
-        role_box.bind("<<ComboboxSelected>>", render)
-        talent_box.bind("<<ComboboxSelected>>", render)
+        for box in (role_box, talent_box, position_box, attack_box):
+            box.bind("<<ComboboxSelected>>", render)
         self._icon_refresh.add(canvas.icons_changed)
 
         actions = ttk.Frame(window)
@@ -1719,7 +1723,9 @@ class App(ttk.Frame):
             picked = ordered
             window.destroy()
 
-        ttk.Button(actions, text="清空", command=lambda: (chosen.clear(), render())).pack(side="left")
+        ttk.Button(actions, text="全选当前筛选", command=lambda: canvas.select_visible_rows(True)).pack(side="left")
+        ttk.Button(actions, text="清空当前筛选", command=lambda: canvas.select_visible_rows(False)).pack(
+            side="left", padx=(8, 0))
         ttk.Button(actions, text="确定", command=confirm).pack(side="right")
         render()
         self._center_window(window, parent=self.master)
@@ -1751,7 +1757,7 @@ class App(ttk.Frame):
             holder.grid(row=row, column=0, sticky="nsew", padx=8, pady=4)
             holder.columnconfigure(0, weight=1)
             holder.rowconfigure(0, weight=1)
-            table = ttk.Treeview(holder, columns=columns, show="headings", height=height)
+            table = AdaptiveTree(holder, columns=columns, show="headings", height=height)
             table.grid(row=0, column=0, sticky="nsew")
             vertical = ttk.Scrollbar(holder, command=table.yview)
             horizontal = ttk.Scrollbar(holder, orient="horizontal", command=table.xview)
@@ -2388,6 +2394,21 @@ class App(ttk.Frame):
                 units.append(int(part))
         return list(dict.fromkeys(units))
 
+    def _refresh_pool_names(self, *_args) -> None:
+        from .datas import open_book
+
+        units = self._pool_ids()
+        book = self.roster_book
+        if units and book is None:
+            book = open_book(Path(self.calculator_var.get().strip() or "."))
+        names = self.save.names if self.save else {}
+        labels = []
+        for unit in units:
+            info = book.info_of(unit) if book else None
+            nickname = book.nickname(unit) if book else ""
+            labels.append(nickname or (info.name if info else "") or names.get(unit) or "名称未知")
+        self.roster_pool_names_var.set("、".join(labels))
+
     def _accessory_pool(self):
         return tuple(dict.fromkeys([*self._pool_ids(), *(u for g in self.roster_groups for u in g.members)]))
 
@@ -2596,6 +2617,7 @@ class App(ttk.Frame):
             **screen_settings,
             **self._active_gear_config(),
             verify=bool(self.verify_var.get()),
+            save_web=bool(self.roster_web_var.get()) and chain_teams == 1,
         )
 
     def _reset_roster_extras(self) -> None:
@@ -2618,11 +2640,10 @@ class App(ttk.Frame):
                 "请把「PCRCalculator 目录」指到安装目录（例如 B:\\IDM\\script\\mzq\\2.11.0）。"
             )
         self.roster_book = book
+        self._refresh_pool_names()
         if self.roster_groups:
             self._refresh_groups()
-        self._append_log(
-            f"角色表：{len(book.characters())} 个角色（unit_info.php {len(book.info)} 条）"
-        )
+        self._append_log(f"角色表：{len(book.characters())} 个角色")
         return book
 
     def _apply_roster_settings(self, settings) -> None:
@@ -2666,7 +2687,7 @@ class App(ttk.Frame):
         self.items_count = ttk.Label(bar, text="")
         self.items_count.pack(side="right")
 
-        self.items_tree = ttk.Treeview(
+        self.items_tree = AdaptiveTree(
             frame, columns=("check", "label", "frame"), show="headings", height=7, selectmode="browse",
         )
         self.items_tree.heading("check", text="选")
@@ -2681,6 +2702,9 @@ class App(ttk.Frame):
         bar_scroll = ttk.Scrollbar(frame, orient="vertical", command=self.items_tree.yview)
         bar_scroll.grid(row=1, column=1, sticky="ns")
         self.items_tree.configure(yscrollcommand=bar_scroll.set)
+        horizontal = ttk.Scrollbar(frame, orient="horizontal", command=self.items_tree.xview)
+        horizontal.grid(row=2, column=0, sticky="ew")
+        self.items_tree.configure(xscrollcommand=horizontal.set)
         self.items_tree.bind("<Button-1>", self._click_item)
         self.items_tree.bind("<space>", self._toggle_focused)
 
@@ -2706,6 +2730,8 @@ class App(ttk.Frame):
         self.open_report_button = ttk.Button(bar, text="打开报告", command=self.open_report)
         self.open_report_button.pack(side="left", padx=(6, 0))
         self._hint(self.open_report_button, "打开本次运行的 报告.md。")
+        ttk.Button(bar, text="查看使用说明", command=self.open_manual).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="打开缓存文件夹", command=self.open_cache_dir).pack(side="left", padx=(6, 0))
         self.clock = tk.Canvas(bar, width=46, height=34, background=self.colors.panel, cursor="hand2",
                                takefocus=True, highlightthickness=1, highlightbackground=self.colors.panel,
                                highlightcolor=self.colors.violet)
@@ -2795,7 +2821,7 @@ class App(ttk.Frame):
         result_tab.rowconfigure(0, weight=1)
         result_tab.columnconfigure(0, weight=1)
         columns = ("label", "pass", "frames", "decision", "gain", "battles")
-        self.result_tree = ttk.Treeview(result_tab, columns=columns, show="headings", height=12)
+        self.result_tree = AdaptiveTree(result_tab, columns=columns, show="headings", height=12)
         for column, heading, width, anchor in (
             ("label", "项", 220, "w"),
             ("pass", "轮", 46, "center"),
@@ -2869,6 +2895,7 @@ class App(ttk.Frame):
         for col, title in zip(columns, names):
             self.result_tree.heading(col, text=title)
         self.result_tree.configure(displaycolumns=[col for col, title in zip(columns, names) if title])
+        self.result_tree.reset_widths()
 
     # ------------------------------------------------------------------ items
 
@@ -2977,7 +3004,17 @@ class App(ttk.Frame):
             self._report_error(f"打不开这条轴：\n{exc}")
             self.status_var.set("轴文件读取失败")
             return
+        missing = [unit for unit in save.unit_ids if not save.names.get(unit)]
+        if missing:
+            from .datas import cached_unit_name, open_book
+
+            book = self.roster_book or open_book(Path(self.calculator_var.get().strip() or "."))
+            for unit in missing:
+                name = (book.known_name(unit) if book else "") or cached_unit_name(unit)
+                if name:
+                    save.names[unit] = name
         self.save = save
+        self._refresh_pool_names()
         self.axis_dir = save.path.parent
         if not keep_run_group or self.axis_runs_dir is None:
             self.axis_runs_dir = self.axis_dir / "runs" / save.path.stem
@@ -3359,6 +3396,7 @@ class App(ttk.Frame):
                 "clan_ex_locks": dict(self.clan_ex_locks),
                 "to_max_attr": bool(self.to_max_attr_var.get()),
                 "every_combo": bool(self.every_combo_var.get()),
+                "save_web": bool(self.roster_web_var.get()),
                 "chain_teams": {"单队": 1, "两队": 2, "三队": 3}[self.roster_chain_teams_var.get()],
                 "beam_width": self.roster_beam_width_var.get().strip(),
                 **{key: var.get().strip() for key, var in self.roster_screen_vars.items()},
@@ -3518,6 +3556,7 @@ class App(ttk.Frame):
             self.to_max_attr_var.set(bool(roster.get("to_max_attr", True)))
             self.roster_current_team_var.set(bool(roster.get("test_current_team", False)))
             self.every_combo_var.set(bool(roster.get("every_combo", True)))
+            self.roster_web_var.set(bool(roster.get("save_web", False)))
             self.roster_chain_teams_var.set({1: "单队", 2: "两队", 3: "三队"}.get(int(roster.get("chain_teams") or 1), "单队"))
             self.roster_beam_width_var.set(str(roster.get("beam_width") or 16))
             for key, var in self.roster_screen_vars.items():
@@ -3772,7 +3811,8 @@ class App(ttk.Frame):
             self._append_log(line)
         extra: dict = {}
         if mode == mode_registry.ROSTER and self.roster_book is not None:
-            extra["names"] = {unit: self.roster_book.label(unit) for unit in settings.candidate_pool}
+            extra["names"] = {unit: name for unit in settings.candidate_pool
+                              if (name := self.roster_book.known_name(unit))}
         self.session = spec.open_session(
             self.save, settings, run_dir, log=self._log, resume_state=resume_state, **extra,
         )
@@ -3781,10 +3821,10 @@ class App(ttk.Frame):
         self.shown_results = 0
         self.shown_history = 0
         self.output.select(self.log_tab)
-        self._result_columns(mode)
         self.shown_team = ()
         self.shown_zero = None
         self.result_tree.delete(*self.result_tree.get_children())
+        self._result_columns(mode)
         total = len(targets) * max(1, int(getattr(settings, "job", settings).passes)) if targets else 1
         if mode == mode_registry.GA:
             total = int(getattr(settings, "generations", 1))
@@ -4091,7 +4131,7 @@ class App(ttk.Frame):
                     self.icon_bar.configure(maximum=max(1, total), value=done)
                     self.icon_status.configure(text=f"图标：{done} / {total}")
                 elif kind == "icons_done":
-                    self.icon_status.configure(text=f"图标缓存：{_icon_dir_text()}")
+                    self.icon_status.configure(text="")
                     for refresh in self._icon_refresh:
                         refresh()
                 elif kind == "icons_pack":
@@ -4293,7 +4333,8 @@ class App(ttk.Frame):
     # ------------------------------------------------------------------ output
 
     def _log(self, message: str) -> None:
-        self.log_events.put(str(message))
+        message = timestamp_log(message)
+        self.log_events.put(message)
         if self.log_file is not None:
             try:
                 self.log_file.write(f"{message}\n")
@@ -4314,7 +4355,7 @@ class App(ttk.Frame):
         self.status_var.set("出错：见日志")
 
     def _append_log(self, message: str) -> None:
-        self._append_logs([str(message)])
+        self._append_logs([timestamp_log(message)])
 
     def _append_logs(self, messages: list[str]) -> None:
         if not messages:
@@ -4359,9 +4400,33 @@ class App(ttk.Frame):
         if not run_dir:
             self._notice("还没有跑过。")
             return
-        report = Path(run_dir) / "报告.md"
-        target = report if report.is_file() else Path(run_dir)
-        _open_path(target)
+        self._open_markdown(Path(run_dir) / REPORT_MD)
+
+    def open_manual(self) -> None:
+        bundled = Path(__file__).with_name(MANUAL_NAME)
+        source = Path(__file__).resolve().parents[2] / MANUAL_NAME
+        self._open_markdown(bundled if bundled.is_file() else source)
+
+    def open_cache_dir(self) -> None:
+        from .settings import app_dir
+
+        path = app_dir()
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            _open_path(path)
+        except OSError as exc:
+            self._report_error(f"打不开缓存文件夹：{exc}")
+
+    def _open_markdown(self, path: Path) -> None:
+        from .markdown_view import show_markdown
+
+        try:
+            window = show_markdown(self, path, self.colors)
+        except (OSError, ImportError, ValueError, tk.TclError) as exc:
+            self._report_error(f"打不开 {path.name}：{exc}")
+            return
+        self._center_window(window, size=(min(980, window.winfo_screenwidth() - 60),
+                                          min(740, window.winfo_screenheight() - 90)))
 
     # ------------------------------------------------------------------ resume
 
@@ -4557,6 +4622,7 @@ class App(ttk.Frame):
         enabled = bool(self.save and self.save.is_labyrinth_boss and not running)
         self.roster_chain_count.configure(state="readonly" if enabled else "disabled")
         params_enabled = enabled and self.roster_chain_teams_var.get() != "单队"
+        self.roster_web_check.configure(state="disabled" if running or params_enabled else "normal")
         state = "normal" if params_enabled else "disabled"
         self.roster_beam_width_entry.configure(state=state)
         shortlist = self.roster_screen_vars["chain_shortlist"].get().strip()

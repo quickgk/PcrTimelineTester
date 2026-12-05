@@ -24,9 +24,11 @@ from pathlib import Path
 import re
 import sys
 from typing import Any, Callable
+from unicodedata import combining, east_asian_width
 from zipfile import BadZipFile
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment
 from openpyxl.utils.exceptions import InvalidFileException
 
 DURATION = re.compile(r"(?:尾刀|补偿)\s*(\d+(?:\.\d+)?)\s*(?:s|秒)", re.IGNORECASE)
@@ -200,7 +202,7 @@ def _looks_numeric(value: str) -> bool:
     return True
 
 
-def read_names(path: Path) -> dict[int, str]:
+def _read_base_names(path: Path) -> tuple[dict[int, str], dict[int, str]]:
     """Character / boss names from the exported workbook's ``基础数据`` sheet.
 
     The save JSON carries no names at all (``PlayerList`` is unitId + levels), so the
@@ -215,25 +217,28 @@ def read_names(path: Path) -> dict[int, str]:
     try:
         workbook = load_workbook(path, read_only=True, data_only=True)
     except (OSError, BadZipFile, InvalidFileException, KeyError, ValueError):
-        return {}
+        return {}, {}
     try:
         if NAME_SHEET not in workbook.sheetnames:
-            return {}
+            return {}, {}
         rows = list(workbook[NAME_SHEET].iter_rows(values_only=True))
     except (KeyError, OSError, ValueError, BadZipFile, InvalidFileException):
-        return {}
+        return {}, {}
     finally:
         workbook.close()
 
     names: dict[int, str] = {}
+    bosses: dict[int, str] = {}
     characters = 0
     boss_block = False
     for row in rows:
         cells = list(row) + [None, None]
-        joined = " ".join(str(cell) for cell in cells if cell is not None).upper()
-        if "BOSS" in joined:
+        heading = cells[0].strip().upper() if isinstance(cells[0], str) else ""
+        if "BOSS" in heading:
             boss_block = True
             continue
+        if boss_block and heading.startswith("角色"):
+            break
         if characters >= CHARACTER_ROWS and not boss_block:
             # Everything below the character block (角色UB时间 …) is not a roster.
             continue
@@ -241,10 +246,17 @@ def read_names(path: Path) -> dict[int, str]:
         label = cells[1].strip() if isinstance(cells[1], str) else ""
         if unit_id is None or not label or _looks_numeric(label):
             continue
-        names.setdefault(unit_id, label)
-        if not boss_block:
+        if boss_block:
+            bosses.setdefault(unit_id, label)
+        else:
+            names.setdefault(unit_id, label)
             characters += 1
-    return names
+    return names, bosses
+
+
+def read_names(path: Path) -> dict[int, str]:
+    names, bosses = _read_base_names(path)
+    return {**bosses, **names}
 
 
 @dataclass
@@ -262,6 +274,7 @@ class SaveFile:
     semantic: list[list[int]] = field(default_factory=list)
     sequence: tuple[int, ...] | None = None
     names: dict[int, str] = field(default_factory=dict)
+    base_boss_name: str | None = None
 
     @property
     def has_frames(self) -> bool:
@@ -291,7 +304,7 @@ class SaveFile:
         for enemy_id in self.enemy_ids:
             if self.names.get(enemy_id):
                 return self.names[enemy_id]
-        return None
+        return self.base_boss_name
 
     @property
     def boss_label(self) -> str:
@@ -454,10 +467,13 @@ def read_save(
         raw = object_fields(json.loads(gzip.decompress(base64.b64decode(encoded))), "Excel 轴")
     except (KeyError, OSError, EOFError, ValueError, BadZipFile, InvalidFileException) as exc:
         raise ValueError(f"无法读取 Excel 的 {SAVE_SHEET} 轴数据，文件 {path.name}，{exc}") from exc
-    return parse_save(
-        path, raw, str(header or SAVE_SHEET), names=read_names(path),
+    names, bosses = _read_base_names(path)
+    save = parse_save(
+        path, raw, str(header or SAVE_SHEET), names={**bosses, **names},
         require_frames=require_frames, allow_empty=allow_empty, log=log,
     )
+    save.base_boss_name = next(iter(bosses.values()), None)
+    return save
 
 
 def write_tuned_save(
@@ -517,18 +533,15 @@ def write_tuned_save(
         sheet.title = sheet_name[:31] or SUMMARY_SHEET
         for row in summary:
             sheet.append(list(row))
-        sheet.column_dimensions["A"].width = 22
-        sheet.column_dimensions["B"].width = 52
-        sheet.column_dimensions["C"].width = 60 if sheet_name == "阵容结果" else 22
-        if sheet_name == "阵容结果":
-            sheet.column_dimensions["D"].width = 18
-            sheet.column_dimensions["E"].width = 60
+        _fit_sheet_columns(sheet)
         base = _source_base_rows(Path(save.path))
+        base = _updated_base_rows(save, base)
         if base:
             # Keep 基础数据 so the tuned workbook still shows Chinese names when re-imported here.
             extra = workbook.create_sheet(NAME_SHEET)
             for row in base:
                 extra.append(list(row))
+            _fit_sheet_columns(extra)
         saved = workbook.create_sheet(SAVE_SHEET)
         saved.append([save.header])
         saved.append([encoded])
@@ -536,6 +549,42 @@ def write_tuned_save(
         workbook.save(path)
     finally:
         workbook.close()
+
+
+def _fit_sheet_columns(sheet) -> None:
+    max_width = 100
+    for column in sheet.columns:
+        width = 10
+        for cell in column:
+            if cell.value is None:
+                continue
+            lines = str(cell.value).split("\n")
+            lengths = [sum(2 if east_asian_width(char) in "WF" else 1
+                           for char in line if not combining(char)) for line in lines]
+            width = max(width, max(lengths) + 3)
+            if len(lines) > 1 or max(lengths) + 3 > max_width:
+                cell.alignment = Alignment(wrap_text=True, vertical="top")
+        sheet.column_dimensions[column[0].column_letter].width = min(width, max_width)
+
+
+def _updated_base_rows(save: SaveFile, base: list[list[Any]]) -> list[list[Any]]:
+    from .datas import cached_unit_name
+
+    boss_start = next((index for index, row in enumerate(base) if "BOSS" in str(row[0]).upper()), len(base))
+    previous = [_unit_id(row[0]) for row in base[:boss_start]
+                if len(row) > 1 and _unit_id(row[0]) is not None
+                and isinstance(row[1], str) and not _looks_numeric(row[1])]
+    if previous[:CHARACTER_ROWS] == save.unit_ids or not (base or save.names):
+        return base
+    boss_end = next((index for index in range(boss_start + 1, len(base))
+                     if str(base[index][0]).startswith("角色")), len(base))
+    rows = [["角色基础参数"], ["角色ID", "角色名字", "角色等级", "角色星级", "好感度", "Rank"]]
+    rows.extend([unit, save.names.get(unit) or cached_unit_name(unit), player.get("level"), player.get("rarity"),
+                 player.get("love"), player.get("rank")] for unit, player in zip(save.unit_ids, save.players))
+    rows.extend(base[boss_start:boss_end])
+    if boss_start == len(base) and save.boss_name and save.enemy_ids:
+        rows.extend([["BOSS详情"], [save.enemy_ids[0], save.boss_name]])
+    return rows
 
 
 def _source_base_rows(path: Path, limit: int = 200) -> list[list[Any]]:

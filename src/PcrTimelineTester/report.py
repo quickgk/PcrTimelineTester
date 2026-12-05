@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import json
 from pathlib import Path
 import sys
@@ -50,6 +51,12 @@ def read_json(path: Path) -> dict:
     return data
 
 
+def timestamp_log(message: str, now: datetime | None = None) -> str:
+    now = now or datetime.now()
+    prefix = f"[{now.year}/{now.month}/{now.day} {now:%H:%M}] "
+    return "\n".join(prefix + line for line in (str(message).splitlines() or [""]))
+
+
 @dataclass
 class RunLog:
     """Print to the console and keep the same text in ``log.txt``."""
@@ -64,7 +71,7 @@ class RunLog:
         self._stream = self.path.open("a", encoding="utf-8")
 
     def __call__(self, message: str) -> None:
-        text = str(message)
+        text = timestamp_log(message)
         if self.echo:
             print(text, flush=True)
         stream = self._stream
@@ -448,6 +455,8 @@ def write_roster_report(path: Path, summary: dict, *, names: dict[int, str] | No
     lines.append(f"- 模拟场次：{_int_text(summary.get('battles'))} 场")
     if summary.get("result_workbook"):
         lines.append(f"- 结果轴：`{summary.get('result_workbook')}`（角色已换成最优阵容，导入 PCRCalculator 即可）")
+    if summary.get("result_web"):
+        lines.append(f"- [查看阵容网页]({Path(summary['result_web']).name})")
     lines.append("")
     lines.append("## 最优阵容")
     lines.append("")

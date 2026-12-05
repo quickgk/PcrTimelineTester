@@ -156,6 +156,7 @@ def test_gui_restores_parameters_and_checked_items_after_reopening(monkeypatch, 
     app.include_boss_var.set(True)
     app.verify_var.set(False)
     app.only_checked_var.set(True)
+    app.roster_web_var.set(True)
     app.step_var.set("9")
     app.outer_probes_var.set("0")
     app.threshold_mode_var.set(ThresholdMode.PERCENT.label)
@@ -171,6 +172,7 @@ def test_gui_restores_parameters_and_checked_items_after_reopening(monkeypatch, 
 
     assert reopened.save.path == save.path
     assert reopened.selection == {"0:1", "5:0"}
+    assert reopened.roster_web_var.get()
     job = reopened._job_settings()
     assert (job.battle_time, job.seed, job.samples) == (45, 0, 3)
     assert job.include_boss and not job.verify
@@ -192,6 +194,7 @@ def test_gui_keeps_roster_chain_preference_when_controls_are_disabled(monkeypatc
     monkeypatch.setattr(tk, "_default_root", tk.Tcl())
     app = _settings_app()
     app.roster_chain_count = Mock()
+    app.roster_web_check = Mock()
     app.roster_beam_width_entry = Mock()
     app.roster_screen_entries = {key: Mock() for key in app.roster_screen_vars}
     app._restore_settings({"roster": {"chain_teams": 3, "verify": False, "chain_shortlist": 600,

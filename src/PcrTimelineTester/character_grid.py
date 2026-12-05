@@ -61,6 +61,14 @@ class CharacterGrid(tk.Canvas):
         self.yview_moveto(0)
         self._layout()
 
+    def select_visible_rows(self, selected):
+        units = {character.unit_id for character in self.rows}
+        if selected:
+            self.chosen.update(units)
+        else:
+            self.chosen.difference_update(units)
+        self._layout()
+
     def _resize(self, event):
         self.columns = max(1, min(3, event.width // 200))
         self.cell_width = max(1, event.width // self.columns)
@@ -96,8 +104,9 @@ class CharacterGrid(tk.Canvas):
             avatar = self.create_image(x+31, y, image=self.icons.get(unit, ""), tags=tag)
             self.create_text(x+50, y-self.line_height/2, tags=tag, anchor="w", font="TkDefaultFont",
                              text=character.label, fill=self.foreground)
+            details = "·".join(filter(None, (character.group_label, character.position, character.attack_type)))
             self.create_text(x+50, y+self.line_height/2, tags=tag, anchor="w", font="TkDefaultFont",
-                             text=character.group_label, fill=self.accent)
+                             text=details, fill=self.accent)
             self.cells[index] = (box, avatar)
         self._focus()
         if self.timer is None:

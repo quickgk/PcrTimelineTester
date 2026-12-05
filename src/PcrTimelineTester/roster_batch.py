@@ -185,6 +185,7 @@ class RosterBatchSession:
                 save.names.update(self.names)
                 source_settings = self.settings.with_changes(
                     pool=team, groups=(), test_current_team=True, current_team=team, chain_teams=1,
+                    save_web=False,
                 )
                 if self.mode == modes.ROSTER:
                     # 阵容评分直接复用开战配置，单队的 HTTP 请求串行，四路并发由批次统一提供。

@@ -145,6 +145,7 @@ class RosterSettings:
     chain_shortlist: int = 0
     chain_samples_per_unit: int = DEFAULT_CHAIN_SAMPLES_PER_UNIT
     chain_measured_pct: int = DEFAULT_CHAIN_MEASURED_PCT
+    save_web: bool = False
 
     def __post_init__(self) -> None:
         if not 1 <= int(self.battle_time) <= 90:
@@ -240,6 +241,7 @@ class RosterSettings:
             "chain_shortlist": self.chain_shortlist,
             "chain_samples_per_unit": self.chain_samples_per_unit,
             "chain_measured_pct": self.chain_measured_pct,
+            "save_web": self.save_web,
         }
 
     @classmethod
@@ -272,6 +274,7 @@ class RosterSettings:
             chain_shortlist=int(data.get("chain_shortlist") or 0),
             chain_samples_per_unit=data.get("chain_samples_per_unit", DEFAULT_CHAIN_SAMPLES_PER_UNIT),
             chain_measured_pct=data.get("chain_measured_pct", DEFAULT_CHAIN_MEASURED_PCT),
+            save_web=bool(data.get("save_web", False)),
         )
 
     def with_changes(self, **changes) -> "RosterSettings":
@@ -399,6 +402,7 @@ class TeamScore:
     accessories: tuple[str, ...] = ()
     final_hp_by_seed: tuple[dict[int, int], ...] = ()
     initial_hp_by_seed: tuple[dict[int, int], ...] = ()
+    ex_equipment: tuple[tuple[int, ...], ...] = ()
 
     @property
     def is_win(self) -> bool:
@@ -413,6 +417,7 @@ class TeamScore:
             "accessories": list(self.accessories),
             "final_hp_by_seed": list(self.final_hp_by_seed),
             "initial_hp_by_seed": list(self.initial_hp_by_seed),
+            "ex_equipment": [list(items) for items in self.ex_equipment],
         }
 
     @classmethod
@@ -433,6 +438,7 @@ class TeamScore:
                 if isinstance(row, dict) else {}
                 for row in (data.get("initial_hp_by_seed") or ())
             ),
+            ex_equipment=tuple(tuple(items) for items in data.get("ex_equipment", ())),
         )
 
 
@@ -770,12 +776,14 @@ class TeamEvaluator:
                     for seed_index in range(len(seeds))
                 ]
                 damage = sum(r["damage"] for r in samples) // len(seeds)
+                first = samples[0]
+                equipment = first.get("ex_equipment", {})
                 score = TeamScore(damage,
                                   max(r["frames"] for r in samples), max(r["result"] for r in samples),
                                   tuple(flags), gear,
                                   tuple(dict(r.get("final_hp_by_enemy") or {}) for r in samples),
-                                  tuple(dict(r.get("initial_hp_by_enemy") or {}) for r in samples))
-                first = samples[0]
+                                  tuple(dict(r.get("initial_hp_by_enemy") or {}) for r in samples),
+                                  tuple(equipment.get(unit, ()) for unit in teams[index]) if equipment else ())
                 if (first.get("replay") and
                         (self.highest_replay is None or score.damage > self.highest_replay["metric"]) and
                         all(len(set(teams[index]).intersection(g.members)) >= g.minimum
@@ -931,6 +939,10 @@ class TeamEvaluator:
                 profiles = {p["unitId"]: p for p in item.get("PlayerList") or ()}
                 players = [{k: v for k, v in profiles[p["unitId"]].items() if k in UNIT_FIELDS}
                            for p in players if p["unitId"] in profiles]
+            if self.settings.chain_teams == 1:
+                result["ex_equipment"] = {
+                    p["unitId"]: tuple(p["exEquip"][:3]) for p in players if isinstance(p.get("exEquip"), list)
+                }
             if len(players) == TEAM_SIZE and isinstance(frames, list) and len(frames) >= TEAM_SIZE:
                 result["replay"] = dict(players=players, frames=frames, damage=round(stats["TotalDamage"]),
                                         expected=expected)
@@ -1556,6 +1568,8 @@ class RosterJob:
             "toggles": [bool(flag) for flag in score.toggles],
             "accessories": list(score.accessories),
         }
+        if score.ex_equipment:
+            entry["ex_equipment"] = [list(items) for items in score.ex_equipment]
         if len(self.results) < RESULT_LIMIT:
             self.results.append(entry)
             self.results.sort(key=lambda item: -int(item["damage"]))

@@ -599,6 +599,7 @@ ROSTER_PARAMS: tuple[Param, ...] = (
     Param("beam_width", "保留分支", "每层保留的连战分支数。", "int", 16, 1, 256),
     *CHAIN_SCREEN_PARAMS,
     Param("verify", "跑完复核", "导出前用最优阵容再打一场确认伤害。", "bool", True),
+    Param("save_web", "保存当前结果到网页", "将单队阵容搜索的 O/X 结果保存为网页。", "bool", False),
 )
 
 
@@ -630,6 +631,7 @@ def _roster_build(values: dict[str, Any], save: SaveFile):
         test_current_team=bool(values["test_current_team"]),
         current_team=tuple(int(unit) for unit in save.unit_ids),
         chain_teams=values["chain_teams"],
+        save_web=bool(values["save_web"]),
         beam_width=values["beam_width"],
         **{param.name: values[param.name] for param in CHAIN_SCREEN_PARAMS},
     )

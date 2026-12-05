@@ -31,6 +31,7 @@ import httpx
 from .settings import app_dir
 
 ICON_URL = "https://wthee.xyz/redive/jp/resource/icon/unit/{code}.webp"
+EX_ICON_URL = "https://wthee.xyz/redive/jp/resource/icon/ex_equipment/{item}.webp"
 ICON_SUFFIXES = ("61", "31", "11")  # 优先用最大的那套立绘
 ICON_DIR_NAME = "icons"
 ICON_HANDLE = ".webp"
@@ -71,6 +72,7 @@ class UnitInfo:
     talent: int = 0    # 属性（1 火 … 5 暗）
     width: int = 0     # searchAreaWidth，越大越靠后
     name: str = ""
+    atk_type: int = 0
 
 
 def unit_info_path() -> Path:
@@ -87,11 +89,12 @@ def _info_from_payload(raw) -> dict[int, UnitInfo]:
             continue
         role = _as_int(value.get("role")) or 0
         talent = _as_int(value.get("talent")) or 0
-        width = _as_int(value.get("search_area_width")) or 0
+        width = _as_int(value.get("search_area_width", value.get("searchAreaWidth"))) or 0
         name = str(value.get("name") or "").strip()
-        if not (role or talent or width or name):
+        atk_type = _as_int(value.get("atk_type")) or 0
+        if not (role or talent or width or name or atk_type):
             continue
-        result[unit] = UnitInfo(role, talent, width, name)
+        result[unit] = UnitInfo(role, talent, width, name, atk_type)
     return result
 
 
@@ -131,11 +134,11 @@ def load_unit_info(
             response.raise_for_status()
             fetched = _parse_unit_info(response.text)
     except (httpx.HTTPError, OSError) as exc:
-        log(f"提示：取不到角色资料表（{type(exc).__name__}：{exc}），先用本地缓存")
+        log(f"提示：取不到角色资料表（{type(exc).__name__}），先用本地缓存")
         install_unit_info(cached)
         return cached
     if not fetched:
-        log("提示：unit_info.php 里的内容解析不出来，先用本地缓存")
+        log("提示：角色资料解析失败，先用本地缓存")
         install_unit_info(cached)
         return cached
     try:
@@ -147,6 +150,7 @@ def load_unit_info(
                 "talent": entry.talent,
                 "search_area_width": entry.width,
                 "name": entry.name,
+                **({"atk_type": entry.atk_type} if entry.atk_type else {}),
             }
             for unit, entry in sorted(fetched.items())
         }
@@ -177,6 +181,45 @@ def cached_icon(unit_id: int) -> Path | None:
         if path.is_file():
             return path
     return None
+
+
+def ex_equipment_icons(item_ids, *, log=print) -> dict[int, bytes]:
+    """Read cached EX images and fetch only those that are missing."""
+    from tempfile import NamedTemporaryFile
+
+    wanted = sorted({int(item) for item in item_ids if int(item) > 0})
+    if not wanted:
+        return {}
+    directory = icon_dir() / "ex_equipment"
+    directory.mkdir(parents=True, exist_ok=True)
+
+    def read(item: int):
+        path = directory / f"{item}.webp"
+        temporary = None
+        try:
+            if path.is_file():
+                return item, path.read_bytes()
+            reply = _client_pool.get().get(EX_ICON_URL.format(item=item))
+            reply.raise_for_status()
+            data = reply.content
+            if data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+                return item, None
+            with NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(data)
+            temporary.replace(path)
+            return item, data
+        except (httpx.HTTPError, OSError):
+            return item, None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    with ThreadPoolExecutor(max_workers=DEFAULT_WORKERS) as pool:
+        icons = {item: data for item, data in pool.map(read, wanted) if data}
+    if len(icons) != len(wanted):
+        log(f"阵容网页有 {len(wanted) - len(icons)} 个 EX 装备图标未能取得。")
+    return icons
 
 
 def locate_datas(target: Path) -> Path | None:
@@ -232,6 +275,11 @@ def unit_talent(unit_id: int) -> int | None:
     return entry.talent if entry else None
 
 
+def cached_unit_name(unit_id: int) -> str:
+    entry = _info_for(_unit_info(), unit_id)
+    return entry.name if entry else ""
+
+
 def unit_width(unit_id: int) -> int | None:
     """角色的攻击范围（越大越靠后）。战斗里的站位就是这个值从小到大排出来的。"""
     entry = _info_for(_unit_info(), unit_id)
@@ -248,6 +296,20 @@ class Character:
     base_id: int       # unitId // 100
     role: int = 0      # 职能（1 攻击型 … 8 干扰型）
     talent: int = 0    # 属性（1 火 … 5 暗）
+    width: int = 0
+    atk_type: int = 0
+
+    @property
+    def position(self) -> str:
+        if self.width <= 0:
+            return ""
+        if self.width < 300:
+            return "前卫"
+        return "中卫" if self.width < 600 else "后卫"
+
+    @property
+    def attack_type(self) -> str:
+        return {1: "物理", 2: "魔法"}.get(self.atk_type, "")
 
     @property
     def label(self) -> str:
@@ -308,6 +370,10 @@ class DataBook:
         base = int(unit_id) // 100
         return self._names.get(base) or f"角色{base}"
 
+    def known_name(self, unit_id: int) -> str:
+        entry = self.info_of(unit_id)
+        return self.nickname(unit_id) or (entry.name if entry else "") or self._names.get(int(unit_id) // 100, "")
+
     def unit_info_name(self, unit_id: int) -> str:
         base = int(unit_id) // 100
         entry = _info_for(self.info, unit_id)
@@ -342,6 +408,8 @@ class DataBook:
                     unit // 100,
                     self.role_of(unit),
                     self.talent_of(unit),
+                    self.info[unit].width,
+                    self.info[unit].atk_type,
                 )
                 for unit in sorted(ids)
             ]
